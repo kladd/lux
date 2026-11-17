@@ -13,6 +13,15 @@ type Rgb = (u8, u8, u8);
 /// The sprite's size in pixels, drawn for 9×18 cells.
 pub const WIDTH: usize = 72;
 pub const HEIGHT: usize = 36;
+/// How a terminal draws the pet's image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Image {
+    /// In place of the cells' text, so the text must stay unwritten.
+    Sixel,
+    /// Over the cells' text, clear around the sprite.
+    Kitty,
+}
+
 /// The cells the pet covers.
 pub const COLS: u16 = 8;
 pub const ROWS: u16 = 2;
@@ -309,9 +318,10 @@ pub fn fade(px: &mut [Option<Rgb>], bg: Rgb, t: f32) {
     }
 }
 
-/// The sprite scaled to `width`×`height` pixels on `bg`, row by row. An
-/// integer scale keeps the pixel art even when the cells allow one.
-fn scaled(px: &[Option<Rgb>], bg: Rgb, width: usize, height: usize) -> Vec<Rgb> {
+/// The sprite scaled to `width`×`height` pixels, row by row, `None` where
+/// nothing is drawn. An integer scale keeps the pixel art even when the
+/// cells allow one.
+fn scaled(px: &[Option<Rgb>], width: usize, height: usize) -> Vec<Option<Rgb>> {
     let fit = (width as f64 / WIDTH as f64).min(height as f64 / HEIGHT as f64);
     let scale = if fit >= 1.0 { fit.floor() } else { fit };
     let (sw, sh) = (WIDTH as f64 * scale, HEIGHT as f64 * scale);
@@ -322,9 +332,9 @@ fn scaled(px: &[Option<Rgb>], bg: Rgb, width: usize, height: usize) -> Vec<Rgb> 
             let (sx, sy) = ((x as f64 - ox) / scale, (y as f64 - oy) / scale);
             let inside = sx >= 0.0 && sy >= 0.0 && (sx as usize) < WIDTH && (sy as usize) < HEIGHT;
             out.push(if inside {
-                px[sy as usize * WIDTH + sx as usize].unwrap_or(bg)
+                px[sy as usize * WIDTH + sx as usize]
             } else {
-                bg
+                None
             });
         }
     }
@@ -335,23 +345,25 @@ fn scaled(px: &[Option<Rgb>], bg: Rgb, width: usize, height: usize) -> Vec<Rgb> 
 /// deleted under.
 const KITTY_ID: u32 = 7_573_620;
 
-/// The sprite scaled to `width`×`height` pixels on `bg`, as a kitty
-/// graphics image placed over `cols`×`rows` cells at the cursor, which
-/// stays put.
+/// The sprite scaled to `width`×`height` pixels, as a kitty graphics image
+/// placed over `cols`×`rows` cells at the cursor, which stays put. The
+/// sprite is `opacity` opaque and the rest clear, so the terminal's own
+/// background shows through, whatever it is.
 pub fn kitty(
     px: &[Option<Rgb>],
-    bg: Rgb,
+    opacity: f32,
     width: usize,
     height: usize,
     cols: u16,
     rows: u16,
 ) -> String {
     use base64::Engine as _;
-    let rgb: Vec<u8> = scaled(px, bg, width, height)
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0) as u8;
+    let rgba: Vec<u8> = scaled(px, width, height)
         .into_iter()
-        .flat_map(|(r, g, b)| [r, g, b])
+        .flat_map(|p| p.map_or([0; 4], |(r, g, b)| [r, g, b, alpha]))
         .collect();
-    let data = base64::engine::general_purpose::STANDARD.encode(rgb);
+    let data = base64::engine::general_purpose::STANDARD.encode(rgba);
     // Payloads go in chunks of at most 4096 bytes.
     let chunks: Vec<&[u8]> = data.as_bytes().chunks(4096).collect();
     let mut out = String::new();
@@ -361,7 +373,7 @@ pub fn kitty(
         if i == 0 {
             let _ = write!(
                 out,
-                "\x1b_Ga=T,f=24,s={width},v={height},i={KITTY_ID},p=1,c={cols},r={rows},C=1,q=2,m={more};{chunk}\x1b\\"
+                "\x1b_Ga=T,f=32,s={width},v={height},i={KITTY_ID},p=1,c={cols},r={rows},C=1,q=2,m={more};{chunk}\x1b\\"
             );
         } else {
             let _ = write!(out, "\x1b_Gm={more};{chunk}\x1b\\");
@@ -378,8 +390,9 @@ pub fn kitty_delete() -> String {
 /// The sprite scaled to `width`×`height` pixels on `bg`, as a sixel image.
 pub fn sixel(px: &[Option<Rgb>], bg: Rgb, width: usize, height: usize) -> String {
     let mut colors: Vec<Rgb> = vec![bg];
-    let image: Vec<usize> = scaled(px, bg, width, height)
+    let image: Vec<usize> = scaled(px, width, height)
         .into_iter()
+        .map(|color| color.unwrap_or(bg))
         .map(|color| match colors.iter().position(|&c| c == color) {
             Some(i) => i,
             None => {
@@ -498,15 +511,32 @@ mod tests {
     }
 
     #[test]
-    fn kitty_sends_rgb_in_chunks_placed_over_the_cells() {
+    fn kitty_sends_rgba_in_chunks_placed_over_the_cells() {
         let px = vec![None; WIDTH * HEIGHT];
-        let out = kitty(&px, (0, 0, 0), WIDTH, HEIGHT, COLS, ROWS);
+        let out = kitty(&px, 1.0, WIDTH, HEIGHT, COLS, ROWS);
         let first = out.split("\x1b\\").next().unwrap();
-        assert!(first.starts_with("\x1b_Ga=T,f=24,s=72,v=36,"));
+        assert!(first.starts_with("\x1b_Ga=T,f=32,s=72,v=36,"));
         assert!(first.contains(",c=8,r=2,C=1,q=2,m=1;"));
-        // 72×36×3 bytes is 10368 base64 characters: three chunks.
-        assert_eq!(out.matches("\x1b_G").count(), 3);
-        assert_eq!(out.matches("m=1;").count(), 2);
+        // 72×36×4 bytes is 13824 base64 characters: four chunks.
+        assert_eq!(out.matches("\x1b_G").count(), 4);
+        assert_eq!(out.matches("m=1;").count(), 3);
         assert!(out.contains("\x1b_Gm=0;"));
+    }
+
+    #[test]
+    fn kitty_leaves_everything_but_the_sprite_clear() {
+        use base64::Engine as _;
+        let mut px = vec![None; WIDTH * HEIGHT];
+        px[0] = Some((255, 0, 0));
+        let out = kitty(&px, 0.5, WIDTH, HEIGHT, COLS, ROWS);
+        let data: String = out
+            .split("\x1b\\")
+            .filter_map(|chunk| chunk.split_once(';'))
+            .map(|(_, data)| data)
+            .collect();
+        let rgba = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        assert_eq!(rgba[..8], [255, 0, 0, 127, 0, 0, 0, 0]);
     }
 }

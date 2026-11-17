@@ -428,8 +428,8 @@ pub struct Session {
     clock: String,
     next_window_id: WindowId,
     force_redraw: bool,
-    /// Whether the server wants the pet drawn over this session.
-    pet: bool,
+    /// How the server wants the pet drawn over this session, if at all.
+    pet: Option<pet::Image>,
     /// The cells left to the pet's image in the last frame drawn.
     pet_cells: Option<Rect>,
     /// Whether the last frame hid the pet for a transition or popover.
@@ -520,7 +520,7 @@ impl Session {
             clock: String::new(),
             next_window_id,
             force_redraw: true,
-            pet: false,
+            pet: None,
             pet_cells: None,
             pet_covered: false,
             pet_returned: None,
@@ -1099,7 +1099,7 @@ impl Session {
         }
     }
 
-    pub fn set_pet(&mut self, pet: bool) {
+    pub fn set_pet(&mut self, pet: Option<pet::Image>) {
         if self.pet != pet {
             self.pet = pet;
             self.force_redraw = true;
@@ -2500,7 +2500,7 @@ impl Session {
     pub fn has_animation(&self) -> bool {
         self.indicator.is_some()
             || self.connecting.is_some()
-            || self.pet
+            || self.pet.is_some()
             || self.summary.iter().any(|&(state, count)| {
                 count > 0 && matches!(state, agent::Status::Working | agent::Status::Blocked)
             })
@@ -2530,16 +2530,26 @@ impl Session {
             let covered = self.transitions.running()
                 || self.view.prompt.is_some()
                 || self.view.hints.is_some();
-            self.pet_cells = pet::rect(self.area).filter(|_| self.pet && !covered);
+            self.pet_cells = pet::rect(self.area).filter(|_| self.pet.is_some() && !covered);
             if self.pet_cells.is_some() && self.pet_covered {
                 self.pet_returned = Some(Instant::now());
             }
-            self.pet_covered = self.pet && covered;
+            self.pet_covered = self.pet.is_some() && covered;
             if let Some(rect) = self.pet_cells {
                 let buf = frame.buffer_mut();
                 for pos in rect.positions() {
-                    if let Some(cell) = buf.cell_mut(pos) {
-                        cell.set_diff_option(CellDiffOption::Skip);
+                    let Some(cell) = buf.cell_mut(pos) else {
+                        continue;
+                    };
+                    match self.pet {
+                        // The image is clear around the sprite, so the
+                        // cells under it go blank.
+                        Some(pet::Image::Kitty) => {
+                            cell.reset();
+                        }
+                        _ => {
+                            cell.set_diff_option(CellDiffOption::Skip);
+                        }
                     }
                 }
             }

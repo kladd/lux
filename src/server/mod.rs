@@ -2486,17 +2486,17 @@ impl Server {
         }
         let now = std::time::Instant::now();
         let mood = pet::mood(self.sessions.values().flat_map(|s| s.agent_statuses(now)));
-        let pet_sids: Vec<SessionId> = self
+        let pets: HashMap<SessionId, pet::Image> = self
             .clients
             .values()
             .filter(|c| {
                 let sidebar = sidebar_width(&self.config, term::fd_size(&c.raw_out));
-                self.config.pet && mood.is_some() && (c.sixel || c.kitty) && pet_view(c, sidebar)
+                self.config.pet && mood.is_some() && pet_view(c, sidebar)
             })
-            .map(|c| c.attached)
+            .filter_map(|c| Some((c.attached, pet_image(c)?)))
             .collect();
         for (sid, session) in self.sessions.iter_mut() {
-            session.set_pet(pet_sids.contains(sid));
+            session.set_pet(pets.get(sid).copied());
         }
         let Server {
             sessions,
@@ -2531,13 +2531,22 @@ impl Server {
             // The frame just drawn may have left the pet's cells to it.
             let pet = sessions
                 .get(&client.attached)
-                .filter(|_| pet_sids.contains(&client.attached))
+                .filter(|_| pets.contains_key(&client.attached))
                 .and_then(|s| Some((s.pet_cells()?, s.pet_fade(now))));
             match (pet, mood) {
                 (Some((rect, fade)), Some(mood)) => draw_pet(client, config, rect, mood, fade),
                 _ => hide_pet(client),
             }
         }
+    }
+}
+
+/// How the client's terminal draws the pet's image, if it can.
+fn pet_image(client: &Client) -> Option<pet::Image> {
+    if client.kitty {
+        Some(pet::Image::Kitty)
+    } else {
+        client.sixel.then_some(pet::Image::Sixel)
     }
 }
 
@@ -2562,13 +2571,14 @@ fn draw_pet(client: &mut Client, config: &Config, rect: Rect, mood: pet::Mood, f
         hide_pet(client);
         return;
     };
-    let bg = palette::bg_rgb(&config.palette, &client.colors);
     let mut sprite = pet::sprite(mood, pet::clock());
-    pet::fade(&mut sprite, bg, fade);
     let (width, height) = (usize::from(rect.width * cw), usize::from(rect.height * ch));
     let image = if client.kitty {
-        pet::kitty(&sprite, bg, width, height, rect.width, rect.height)
+        pet::kitty(&sprite, fade, width, height, rect.width, rect.height)
     } else {
+        // Sixel has no alpha, so the sprite sits on the terminal's color.
+        let bg = palette::bg_rgb(&config.palette, &client.colors);
+        pet::fade(&mut sprite, bg, fade);
         pet::sixel(&sprite, bg, width, height)
     };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
