@@ -1,5 +1,12 @@
 # News
 
+## 2026-11-12
+
+- Tabs on macOS follow their foreground program: names update and agent
+  status is detected.
+- Claude Code session names reach tab names again when the server was
+  started from inside a Claude Code session.
+
 ## 2026-11-05
 
 - The pet also draws with kitty graphics.

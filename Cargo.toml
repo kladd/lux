@@ -43,3 +43,7 @@ toml = { version = "1", features = ["preserve_order"] }
 portable-pty = { git = "https://github.com/wezterm/wezterm", rev = "4fbd6b8e90e2326b8e25c589768f98bd71ddd047" }
 termwiz = { git = "https://github.com/wezterm/wezterm", rev = "4fbd6b8e90e2326b8e25c589768f98bd71ddd047", features = ["use_serde"] }
 wezterm-term = { git = "https://github.com/wezterm/wezterm", rev = "4fbd6b8e90e2326b8e25c589768f98bd71ddd047", features = ["use_serde"] }
+
+# libproc and sysctl process inspection, standing in for /proc.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

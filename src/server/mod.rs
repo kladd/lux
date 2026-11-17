@@ -18,6 +18,7 @@ pub mod palette;
 pub mod park;
 pub mod persist;
 pub mod pet;
+pub mod proc;
 pub mod search;
 pub mod serve;
 pub mod session;

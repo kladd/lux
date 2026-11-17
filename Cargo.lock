@@ -1353,6 +1353,7 @@ dependencies = [
  "base64",
  "bincode",
  "chrono",
+ "libc",
  "portable-pty",
  "ratatui",
  "ratatui-textarea",

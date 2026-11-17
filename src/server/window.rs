@@ -28,6 +28,7 @@ use crate::server::layout::WindowId;
 use crate::server::modes::ModeTracker;
 use crate::server::palette::TermColors;
 use crate::server::park;
+use crate::server::proc;
 use crate::server::search;
 use crate::server::upgrade::{
     self, AdoptedChild, AdoptedPty, ScreenState as SavedScreen, TabState,
@@ -289,6 +290,20 @@ impl Window {
     }
 }
 
+/// What Claude Code exports to the programs it runs to identify itself as
+/// their parent session.
+const CLAUDE_SESSION_ENV: [&str; 9] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_PID",
+];
+
 pub fn content_rect(rect: Rect) -> Rect {
     // The one chrome row is the tab bar, which also divides stacked windows.
     Rect {
@@ -298,7 +313,7 @@ pub fn content_rect(rect: Rect) -> Rect {
     }
 }
 
-/// The foreground command's name from every /proc source: `comm` may be
+/// The foreground command's name from every kernel source: `comm` may be
 /// truncated, argv[0] may be a symlink or wrapper, and a launcher run
 /// through an interpreter names the agent only in its script argument.
 struct Foreground {
@@ -538,6 +553,12 @@ impl Tab {
         let mut cmd = CommandBuilder::from_argv(argv.iter().map(|arg| (*arg).into()).collect());
         // Programs talk to the engine, not the host terminal, so TERM is fixed.
         cmd.env("TERM", "xterm-256color");
+        // A server started from inside a Claude Code session inherits that
+        // session's identity, and a Claude Code that inherits it in turn
+        // runs as its child, keeping no session file of its own.
+        for var in CLAUDE_SESSION_ENV {
+            cmd.env_remove(var);
+        }
         if let Some(dir) = cwd {
             cmd.cwd(dir);
         }
@@ -1092,20 +1113,13 @@ impl Tab {
 
     fn foreground(&self) -> Option<Foreground> {
         let pid = self.process_group_leader()?;
-        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let argv: Vec<String> = cmdline
-            .split(|b| *b == 0)
-            .filter(|arg| !arg.is_empty())
-            .map(|arg| String::from_utf8_lossy(arg).into_owned())
-            .collect();
+        let argv = proc::argv(pid);
         let arg0 = argv.first().map(|arg| basename(arg).to_string());
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
-            .ok()
+        let exe = proc::exe(pid)
             .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
             .unwrap_or_default();
         Some(Foreground {
-            comm: comm.trim().to_string(),
+            comm: proc::comm(pid),
             arg0: arg0.unwrap_or_default(),
             exe,
             wrapped: wrapped_agent(&argv),
@@ -1144,7 +1158,7 @@ impl Tab {
 
     pub fn working_dir(&self) -> Option<std::path::PathBuf> {
         let pid = self.process_group_leader()?;
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+        proc::cwd(pid)
     }
 
     /// Commit an elapsed idle debounce, returning whether the display
