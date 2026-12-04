@@ -34,6 +34,31 @@ pub fn cwd(pid: i32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
+/// The parent's pid.
+#[cfg(not(target_os = "macos"))]
+pub fn parent(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The parenthesized command name may itself hold spaces and
+    // parentheses, so the fields are counted from its last one.
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// The parent's pid.
+#[cfg(target_os = "macos")]
+pub fn parent(pid: i32) -> Option<i32> {
+    // SAFETY: the struct is plain integers and byte arrays, valid zeroed.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the kernel writes at most `size` bytes into `info`.
+    let written =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if written < size {
+        return None;
+    }
+    i32::try_from(info.pbi_ppid).ok()
+}
+
 /// The kernel's short command name, which may be truncated.
 #[cfg(target_os = "macos")]
 pub fn comm(pid: i32) -> String {
@@ -163,7 +188,7 @@ fn parse_procargs(block: &[u8]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{argv, comm, cwd, exe, parse_procargs};
+    use super::{argv, comm, cwd, exe, parent, parse_procargs};
 
     #[test]
     fn a_running_process_reports_its_command_arguments_and_paths() {
@@ -189,6 +214,18 @@ mod tests {
     }
 
     #[test]
+    fn a_child_reports_this_process_as_its_parent() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let seen = parent(child.id() as i32);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(seen, Some(std::process::id() as i32));
+    }
+
+    #[test]
     fn a_missing_process_reports_nothing() {
         // Above any pid either kernel hands out.
         let pid = i32::MAX;
@@ -196,6 +233,7 @@ mod tests {
         assert!(argv(pid).is_empty());
         assert_eq!(exe(pid), None);
         assert_eq!(cwd(pid), None);
+        assert_eq!(parent(pid), None);
     }
 
     fn block(count: i32, tail: &[u8]) -> Vec<u8> {

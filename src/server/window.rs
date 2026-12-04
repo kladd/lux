@@ -441,6 +441,44 @@ fn agent_in_path(path: &str) -> Option<&'static str> {
     }
 }
 
+/// The session file Claude Code keeps under its own pid.
+fn read_claude_session_file(dir: &std::path::Path, pid: i32) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(dir.join(format!("{pid}.json"))).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The session file for `leader`, or for its nearest descendant that has
+/// one: a wrapper that runs Claude Code as a child stays the foreground
+/// process but owns no session.
+fn claude_session_file_under(dir: &std::path::Path, leader: i32) -> Option<serde_json::Value> {
+    read_claude_session_file(dir, leader).or_else(|| {
+        let (_, pid) = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                let pid: i32 = name.to_str()?.strip_suffix(".json")?.parse().ok()?;
+                Some((generations_below(pid, leader)?, pid))
+            })
+            .min()?;
+        read_claude_session_file(dir, pid)
+    })
+}
+
+/// How many generations `pid` is below `ancestor`, if it descends from it.
+fn generations_below(pid: i32, ancestor: i32) -> Option<usize> {
+    let mut pid = pid;
+    for depth in 1..=32 {
+        pid = proc::parent(pid)?;
+        if pid == ancestor {
+            return Some(depth);
+        }
+        if pid <= 1 {
+            return None;
+        }
+    }
+    None
+}
+
 pub struct Tab {
     pub id: TabId,
     pub name: String,
@@ -1126,15 +1164,12 @@ impl Tab {
         })
     }
 
-    /// The session file Claude Code keeps for its own pid.
+    /// The session file of the Claude Code in the foreground.
     fn claude_session_file(&self) -> Option<serde_json::Value> {
         let pid = self.process_group_leader()?;
         let home = std::env::var_os("HOME")?;
-        let path = std::path::PathBuf::from(home)
-            .join(".claude/sessions")
-            .join(format!("{pid}.json"));
-        let text = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&text).ok()
+        let dir = std::path::PathBuf::from(home).join(".claude/sessions");
+        claude_session_file_under(&dir, pid)
     }
 
     fn claude_session_name(&self) -> Option<String> {
@@ -1708,6 +1743,38 @@ mod tests {
         assert_eq!(wrapped(&["vim", "claude"]), None);
         assert_eq!(wrapped(&["node"]), None);
         assert_eq!(wrapped(&[]), None);
+    }
+
+    #[test]
+    fn a_wrapper_takes_the_session_file_of_the_claude_it_runs() {
+        let dir = std::env::temp_dir().join(format!("lux-claude-sessions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let wrapper = std::process::id() as i32;
+        let write = |pid: i32, name: &str| {
+            std::fs::write(
+                dir.join(format!("{pid}.json")),
+                format!(r#"{{"name":"{name}"}}"#),
+            )
+            .unwrap();
+        };
+        // Another tab's claude, and Claude Code's key file beside it.
+        write(1, "elsewhere");
+        std::fs::write(dir.join(format!("{}.abc.key", child.id())), "").unwrap();
+        let none = claude_session_file_under(&dir, wrapper);
+        write(child.id() as i32, "child");
+        let wrapped = claude_session_file_under(&dir, wrapper);
+        write(wrapper, "own");
+        let own = claude_session_file_under(&dir, wrapper);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(none, None);
+        assert_eq!(wrapped.unwrap()["name"], "child");
+        assert_eq!(own.unwrap()["name"], "own");
     }
 
     #[test]
