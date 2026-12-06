@@ -43,6 +43,7 @@ All keys follow the prefix (default `Ctrl-b`):
 | `r` + `hjkl` | resize split |
 | `m` + `hjkl` | swap with adjacent window |
 | `z` | zoom the focused window |
+| `-` / `+` | minimize the focused window / restore the last minimized |
 | `w` / `x` | close tab / window |
 | `,` | rename tab |
 | `y` / `P` | yank tab / paste it into the focused window |

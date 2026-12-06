@@ -1737,6 +1737,8 @@ impl Session {
             }
             Command::SwapDir(dir) => self.swap_dir(dir),
             Command::Maximize => self.toggle_maximize(self.focus),
+            Command::MinimizeWindow => self.minimize_window(self.focus),
+            Command::RestoreWindow => self.restore_last_minimized(),
             Command::Rotate => {
                 if layout::rotate(&mut self.tree, self.focus) {
                     self.force_redraw = true;
@@ -2033,6 +2035,11 @@ impl Session {
         self.force_redraw = true;
     }
 
+    /// Steps the focused window's active tab, as prefix+`n`/`p` do.
+    pub fn cycle_focused_tab(&mut self, step: isize) {
+        self.cycle_tab(step);
+    }
+
     fn cycle_tab(&mut self, step: isize) {
         let win = self
             .windows
@@ -2158,6 +2165,18 @@ impl Session {
         }
         self.minimized.push(id);
         self.force_redraw = true;
+    }
+
+    /// Restores the most recently minimized window, so minimizing and
+    /// restoring work like a stack.
+    fn restore_last_minimized(&mut self) {
+        let Some(&id) = self.minimized.last() else {
+            return;
+        };
+        self.restore_window(id);
+        if self.minimized.last() == Some(&id) {
+            self.show_message("no room to restore the window here".into());
+        }
     }
 
     /// Splits the focused window. Fails silently if the halves would be
