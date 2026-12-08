@@ -1397,9 +1397,36 @@ impl Server {
                 prompt.set_cursor_line_style(Style::default());
                 client.new_session = Some(prompt);
             }
+            CtKeyCode::Left | CtKeyCode::Char('h') if !ctrl => {
+                self.switcher_cycle_tab(conn, highlight, -1);
+            }
+            CtKeyCode::Right | CtKeyCode::Char('l') if !ctrl => {
+                self.switcher_cycle_tab(conn, highlight, 1);
+            }
             CtKeyCode::Esc => self.switcher_cancel(conn),
             CtKeyCode::Enter => self.switcher_select(conn, highlight),
             _ => {}
+        }
+    }
+
+    /// Cycles the active tab of the highlighted session's focused window,
+    /// so the preview shows it and Enter attaches to it. Beside the
+    /// sidebar only the attached session shows, so another highlighted
+    /// session is left alone rather than changed out of sight.
+    fn switcher_cycle_tab(&mut self, conn: ConnId, highlight: usize, step: isize) {
+        let Some(client) = self.clients.get(&conn) else {
+            return;
+        };
+        let Some(&sid) = switcher_order(&self.sessions, &self.list_order).get(highlight) else {
+            return;
+        };
+        let sidebar = sidebar_width(&self.config, term::fd_size(&client.raw_out)) > 0;
+        if sidebar && sid != client.attached {
+            return;
+        }
+        if let Some(session) = self.sessions.get_mut(&sid) {
+            session.cycle_focused_tab(step);
+            session.request_redraw();
         }
     }
 

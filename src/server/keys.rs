@@ -25,6 +25,8 @@ pub enum Command {
     MoveTabDir(Dir),
     SwapDir(Dir),
     Maximize,
+    MinimizeWindow,
+    RestoreWindow,
     Rotate,
     Rebalance,
     RenameTab,
@@ -72,6 +74,8 @@ impl Command {
             Command::SwapDir(Dir::Up) => "swap window up",
             Command::SwapDir(Dir::Right) => "swap window right",
             Command::Maximize => "maximize window",
+            Command::MinimizeWindow => "minimize window",
+            Command::RestoreWindow => "restore last minimized window",
             Command::Rotate => "rotate split",
             Command::Rebalance => "rebalance splits",
             Command::RenameTab => "rename tab",
@@ -252,6 +256,8 @@ impl Default for KeyTable {
             shift_arrow(CtKeyCode::Up, Command::MoveTabDir(Dir::Up)),
             shift_arrow(CtKeyCode::Right, Command::MoveTabDir(Dir::Right)),
             cmd('z', Command::Maximize),
+            cmd('-', Command::MinimizeWindow),
+            cmd('+', Command::RestoreWindow),
             cmd('i', Command::Rotate),
             (
                 KeyMatch {
@@ -426,6 +432,20 @@ mod tests {
         assert_eq!(
             lookup(&table, key(CtKeyCode::Left, KeyModifiers::CONTROL)),
             None
+        );
+    }
+
+    #[test]
+    fn minimize_and_restore_are_bound() {
+        let table = KeyTable::default();
+        assert_eq!(
+            lookup(&table, key(CtKeyCode::Char('-'), KeyModifiers::NONE)),
+            Some(Command::MinimizeWindow)
+        );
+        // Terminals report `+` with Shift held.
+        assert_eq!(
+            lookup(&table, key(CtKeyCode::Char('+'), KeyModifiers::SHIFT)),
+            Some(Command::RestoreWindow)
         );
     }
 

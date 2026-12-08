@@ -1,5 +1,15 @@
 # News
 
+## 2026-12-06
+
+- In the session switcher, left/right (or `h`/`l`) step through the tabs
+  of the highlighted session's focused window; the preview follows and
+  Enter attaches to the chosen tab. Beside the sidebar they only step
+  the attached session, the one on screen.
+- Prefix+`-` minimizes the focused window and prefix+`+` restores the
+  most recently minimized one, so repeated restores bring windows back
+  in reverse order.
+
 ## 2026-11-12
 
 - Tabs on macOS follow their foreground program: names update and agent
