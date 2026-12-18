@@ -256,6 +256,14 @@ pub fn unfocused_rule(palette: &Palette, colors: &TermColors, dimming: bool) -> 
     toward(palette.dim, fg, bg_rgb(palette, colors), colors, DIM)
 }
 
+/// The foreground `fade` leaves a cell that had `color`.
+pub fn faded(color: Color, palette: &Palette, colors: &TermColors, factor: f32) -> Color {
+    let fg = colors
+        .fg
+        .map_or(palette.fg, |(r, g, b)| Color::Rgb(r, g, b));
+    toward(color, fg, bg_rgb(palette, colors), colors, factor)
+}
+
 /// Fades every cell in `rect` toward the terminal's background, leaving
 /// default backgrounds as they are.
 pub fn fade(buf: &mut Buffer, rect: Rect, palette: &Palette, colors: &TermColors, factor: f32) {

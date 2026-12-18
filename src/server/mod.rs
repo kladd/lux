@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod anim;
 pub mod auto;
+pub mod comet;
 pub mod config;
 pub mod ex;
 pub mod find;
@@ -147,6 +148,8 @@ struct Client {
     /// Where the pet's image was last written and a hash of it, so an
     /// unchanged frame isn't sent again.
     pet: Option<(Rect, u64)>,
+    /// The comet images the terminal holds and where they sit.
+    comets: comet::Drawn,
 }
 
 /// A press on a session list row, which becomes a drag once it leaves it.
@@ -504,6 +507,11 @@ impl Server {
 
     fn needs_frame_tick(&self) -> bool {
         self.any_shown(Session::has_transition)
+            || self.clients.values().any(|c| {
+                self.sessions
+                    .get(&c.attached)
+                    .is_some_and(Session::comet_moving)
+            })
     }
 
     fn tick_agents(&mut self) {
@@ -716,6 +724,9 @@ impl Server {
                 // at the same size, so the next frame repaints every cell.
                 let _ = client.terminal.clear();
                 hide_pet(client);
+                // The cells may be a new size, and the images were drawn
+                // for the old one.
+                comet::forget(&mut client.comets);
                 if let Some(session) = self.sessions.get_mut(&client.attached) {
                     session.set_area(session_area(&self.config, size));
                 }
@@ -876,6 +887,7 @@ impl Server {
                 kitty: false,
                 cell_px: None,
                 pet: None,
+                comets: comet::Drawn::default(),
             },
         );
     }
@@ -2526,6 +2538,18 @@ impl Server {
         for (sid, session) in self.sessions.iter_mut() {
             session.set_pet(pets.get(sid).copied());
         }
+        let comets: Vec<SessionId> = self
+            .clients
+            .values()
+            .filter(|c| {
+                let sidebar = sidebar_width(&self.config, term::fd_size(&c.raw_out));
+                comet_cell(c).is_some() && pet_view(c, sidebar)
+            })
+            .map(|c| c.attached)
+            .collect();
+        for (sid, session) in self.sessions.iter_mut() {
+            session.set_comet(comets.contains(sid));
+        }
         let Server {
             sessions,
             clients,
@@ -2565,6 +2589,11 @@ impl Server {
                 (Some((rect, fade)), Some(mood)) => draw_pet(client, config, rect, mood, fade),
                 _ => hide_pet(client),
             }
+            let (comets, jolts) = sessions
+                .get(&client.attached)
+                .filter(|_| pet_view(client, sidebar))
+                .map_or((&[][..], &[][..]), |s| (s.comets(), s.jolts()));
+            draw_comets(client, comets, jolts);
         }
     }
 }
@@ -2587,6 +2616,28 @@ fn pet_view(client: &Client, sidebar: u16) -> bool {
         && !(client.switcher.is_none() && client.auto.is_some_and(|a| a.presented.is_none()))
         && client.new_session.is_none()
         && client.host_choice.is_none()
+}
+
+/// The client's cell size in pixels, if its terminal draws the images a
+/// comet is made of.
+fn comet_cell(client: &Client) -> Option<(u16, u16)> {
+    client
+        .cell_px
+        .or_else(|| term::fd_cell_pixels(&client.raw_out))
+        .filter(|_| client.kitty)
+}
+
+/// Moves the client's rule images to where `comets` and `jolts` are,
+/// deleting the ones no longer shown.
+fn draw_comets(client: &mut Client, comets: &[comet::Comet], jolts: &[comet::Jolt]) {
+    let Some(cell) = comet_cell(client) else {
+        return;
+    };
+    let out = comet::update(&mut client.comets, comets, jolts, cell);
+    if !out.is_empty() {
+        let _ = client.raw_out.write_all(out.as_bytes());
+        let _ = client.raw_out.flush();
+    }
 }
 
 /// Writes the pet's image over `rect` unless it's what's already there.

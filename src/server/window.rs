@@ -135,10 +135,17 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// pace.
 const FULL_SPEED_RATE: f32 = 8192.0;
 
+/// How much of the way to the sweep's current pace the eased one moves
+/// per second.
+const PACE_EASE: f32 = 2.5;
+
 /// Recent writes, whose volume paces the rule's shimmer sweep.
 struct RecentOutput {
     writes: VecDeque<Write>,
     phase: f32,
+    /// The sweep's pace, from still at 0 to full at 1, eased so it changes
+    /// gradually.
+    pace: f32,
     advanced: Instant,
 }
 
@@ -152,6 +159,7 @@ impl RecentOutput {
         Self {
             writes: VecDeque::new(),
             phase: 0.0,
+            pace: 0.0,
             advanced: now,
         }
     }
@@ -185,6 +193,7 @@ impl RecentOutput {
         let sweeps_per_sec = pace / anim::PERIOD;
         let dt = now.duration_since(self.advanced).as_secs_f32();
         self.phase = (self.phase + sweeps_per_sec * dt).rem_euclid(1.0);
+        self.pace += (pace - self.pace) * (dt * PACE_EASE).min(1.0);
         self.advanced = now;
         self.phase
     }
@@ -979,6 +988,12 @@ impl Tab {
     /// pace while `sustained`.
     pub fn advance_shimmer(&mut self, now: Instant, sustained: bool) -> f32 {
         self.output.advance(now, sustained)
+    }
+
+    /// The rule's sweep pace as of the last advance, from still at 0 to
+    /// full at 1, eased.
+    pub fn shimmer_pace(&self) -> f32 {
+        self.output.pace
     }
 
     pub fn take_bell(&mut self) -> bool {
@@ -2012,6 +2027,25 @@ mod tests {
         output.record(start + Duration::from_millis(1000), 65536);
         let phase = output.advance(start + Duration::from_millis(1500), true);
         assert!((phase - 0.75).abs() < 0.01, "phase {phase}");
+    }
+
+    #[test]
+    fn pace_eases_toward_the_sweep_speed_and_back_to_rest() {
+        let start = Instant::now();
+        let mut output = RecentOutput::new(start);
+        let ms = |n: u64| start + Duration::from_millis(n);
+        // A sustained sweep is at full speed at once, and the pace follows.
+        output.advance(ms(100), true);
+        assert!((output.pace - 0.25).abs() < 0.01, "pace {}", output.pace);
+        for step in 2..=30 {
+            output.advance(ms(step * 100), true);
+        }
+        assert!(output.pace > 0.99, "pace {}", output.pace);
+        // With nothing sustaining it and no output, it settles to rest.
+        for step in 31..=60 {
+            output.advance(ms(step * 100), false);
+        }
+        assert!(output.pace < 0.01, "pace {}", output.pace);
     }
 
     /// A local tab whose engine the test feeds directly.

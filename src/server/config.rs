@@ -32,6 +32,17 @@ impl RuleStyle {
     }
 }
 
+/// How a tab bar's rule shows that its tab's agent is at work.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ProgressIndicator {
+    /// An image running along the rule, where the terminal draws kitty
+    /// graphics, and the band elsewhere.
+    #[default]
+    Comet,
+    /// The shimmer band, in the rule's own characters.
+    Cells,
+}
+
 /// How the first frame after attaching is revealed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum AttachStyle {
@@ -74,6 +85,7 @@ pub struct Config {
     pub copy_on_select: bool,
     pub osc_titles: OscTitles,
     pub rule_style: RuleStyle,
+    pub progress_indicator: ProgressIndicator,
     pub palette: Palette,
     /// Darken every window but the focused one.
     pub dim_unfocused: bool,
@@ -100,6 +112,7 @@ impl Default for Config {
             copy_on_select: true,
             osc_titles: OscTitles::default(),
             rule_style: RuleStyle::default(),
+            progress_indicator: ProgressIndicator::default(),
             palette: Palette::default(),
             dim_unfocused: true,
             shadows: false,
@@ -223,6 +236,7 @@ pub const KEYS: &[&str] = &[
     "copy-on-select",
     "osc-titles",
     "rule-style",
+    "progress-indicator",
     "palette",
     "dim-unfocused",
     "shadows",
@@ -240,6 +254,7 @@ pub fn values(key: &str) -> &'static [&'static str] {
         | "layout-transitions" | "sidebar" | "grid-mouse" | "pet" => &["true", "false"],
         "osc-titles" => &["none", "agents", "all"],
         "rule-style" => &["rule", "dots"],
+        "progress-indicator" => &["comet", "cells"],
         "palette" => &["default"],
         "attach-style" => &[
             "none",
@@ -296,6 +311,12 @@ fn apply(config: &mut Config, key: &str, value: &toml::Value) -> bool {
         ("osc-titles", Some("all")) => config.osc_titles = OscTitles::All,
         ("rule-style", Some("rule")) => config.rule_style = RuleStyle::Rule,
         ("rule-style", Some("dots")) => config.rule_style = RuleStyle::Dots,
+        ("progress-indicator", Some("comet")) => {
+            config.progress_indicator = ProgressIndicator::Comet;
+        }
+        ("progress-indicator", Some("cells")) => {
+            config.progress_indicator = ProgressIndicator::Cells;
+        }
         ("palette", name) => match name.and_then(Palette::named) {
             Some(palette) => config.palette = palette,
             None => return false,
@@ -415,6 +436,24 @@ mod tests {
         assert_eq!(
             from_toml("osc-titles = true", "test").osc_titles,
             OscTitles::Agents
+        );
+    }
+
+    #[test]
+    fn progress_indicator_option_parses_and_defaults_to_comet() {
+        let parse = |text: &str| from_toml(text, "test").progress_indicator;
+        assert_eq!(parse(""), ProgressIndicator::Comet);
+        assert_eq!(
+            parse("progress-indicator = \"cells\""),
+            ProgressIndicator::Cells
+        );
+        assert_eq!(
+            parse("progress-indicator = \"comet\""),
+            ProgressIndicator::Comet
+        );
+        assert_eq!(
+            parse("progress-indicator = \"band\""),
+            ProgressIndicator::Comet
         );
     }
 

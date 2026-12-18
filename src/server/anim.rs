@@ -40,14 +40,36 @@ pub fn shimmer(base: Color, bg: Color, i: usize, len: usize, elapsed: Duration) 
 /// The same band `phase` of the way through its sweep, for callers that
 /// pace the sweep themselves. Text outside the band sits halfway into `bg`.
 pub fn shimmer_at(base: Color, bg: Color, i: usize, len: usize, phase: f32) -> Color {
-    let half_width = (len as f32 * 0.1).max(MIN_BAND_HALF_WIDTH);
-    let padding = PADDING.max(half_width.ceil() as usize);
-    let period_cells = (len + 2 * padding) as f32;
-    let pos = phase.rem_euclid(1.0) * period_cells;
-    let dist = ((i + padding) as f32 - pos).abs().min(half_width);
+    let half_width = band_half_width(len);
+    let dist = (i as f32 - band_center(len, phase)).abs().min(half_width);
     let t = 0.5 * (1.0 + (std::f32::consts::PI * dist / half_width).cos());
     let bg = crate::server::palette::rgb(bg).unwrap_or((0, 0, 0));
     blend(bg, rgb(base), 0.5 + 0.5 * t)
+}
+
+fn band_half_width(len: usize) -> f32 {
+    (len as f32 * 0.1).max(MIN_BAND_HALF_WIDTH)
+}
+
+/// Where the band's center is `phase` of the way through its sweep over
+/// `len` characters, in characters from the first; off either end while
+/// the band is out of sight.
+pub fn band_center(len: usize, phase: f32) -> f32 {
+    let padding = PADDING.max(band_half_width(len).ceil() as usize);
+    let period_cells = (len + 2 * padding) as f32;
+    phase.rem_euclid(1.0) * period_cells - padding as f32
+}
+
+/// Shimmering text's color outside the band, drawn over `bg`.
+pub fn shimmer_rest(base: Color, bg: Color) -> Color {
+    let bg = crate::server::palette::rgb(bg).unwrap_or((0, 0, 0));
+    blend(bg, rgb(base), 0.5)
+}
+
+/// Shimmering text's color at the band's center.
+pub fn shimmer_peak(base: Color) -> Color {
+    let (r, g, b) = rgb(base);
+    Color::Rgb(r, g, b)
 }
 
 /// The text's color as it pulses between dim and full intensity.
@@ -134,6 +156,20 @@ mod tests {
         let len = "[working]".len();
         let center = shimmer_at(Color::Yellow, Color::Black, 4, len, 14.0 / 29.0);
         assert_eq!(center, Color::Rgb(205, 205, 0));
+    }
+
+    #[test]
+    fn rest_and_peak_match_the_band_far_from_and_at_its_center() {
+        let len = "[working]".len();
+        assert_eq!(
+            shimmer_rest(Color::Yellow, Color::Black),
+            shimmer_at(Color::Yellow, Color::Black, 0, len, 0.5)
+        );
+        assert_eq!(
+            shimmer_peak(Color::Yellow),
+            shimmer_at(Color::Yellow, Color::Black, 4, len, 14.0 / 29.0)
+        );
+        assert_eq!(band_center(len, 14.0 / 29.0), 4.0);
     }
 
     #[test]

@@ -57,6 +57,12 @@ pub fn clock() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// Which shake of the blocked mood the clock is in at `t` milliseconds, a
+/// new one every 90, or `None` in the calm between bursts.
+pub fn blocked_shake(t: u64) -> Option<u64> {
+    (t % 1600 < 700).then_some(t / 90)
+}
+
 /// The cells at the right edge of `area`, directly above its status line.
 pub fn rect(area: Rect) -> Option<Rect> {
     (area.width >= COLS && area.height > ROWS)
@@ -139,7 +145,11 @@ pub fn sprite(mood: Mood, t: u64) -> Vec<Option<Rgb>> {
         Mood::Idle if (t as f64 / 2400.0 * std::f64::consts::TAU).sin() > 0.0 => c.dy = 1,
         Mood::Waiting if t % 4000 < 260 => c.dy = -1,
         Mood::Done if t % 1400 < 300 => c.dy = -1,
-        Mood::Blocked if t % 1600 < 700 => c.dx = if (t / 90) % 2 == 1 { 1 } else { -1 },
+        Mood::Blocked => {
+            if let Some(shake) = blocked_shake(t) {
+                c.dx = if shake % 2 == 1 { 1 } else { -1 };
+            }
+        }
         _ => {}
     }
     let wing = match mood {
@@ -443,6 +453,16 @@ pub fn sixel(px: &[Option<Rgb>], bg: Rgb, width: usize, height: usize) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_shake_is_a_burst_of_steps_then_calm() {
+        assert_eq!(blocked_shake(0), Some(0));
+        assert_eq!(blocked_shake(95), Some(1));
+        assert_eq!(blocked_shake(699), Some(7));
+        assert_eq!(blocked_shake(700), None);
+        assert_eq!(blocked_shake(1599), None);
+        assert_eq!(blocked_shake(1600), Some(17));
+    }
 
     #[test]
     fn the_most_urgent_agent_sets_the_mood() {

@@ -24,7 +24,8 @@ use termwiz::surface::CursorVisibility;
 
 use crate::server::agent;
 use crate::server::anim::{self, Anim};
-use crate::server::config::{self, Config};
+use crate::server::comet::{self, Comet, Jolt};
+use crate::server::config::{self, Config, ProgressIndicator};
 use crate::server::ex::{self, ExCommand};
 use crate::server::host::{self, HostId, HostLink};
 use crate::server::input;
@@ -263,9 +264,21 @@ struct TabBadge {
 #[derive(Clone, Copy)]
 enum Rule {
     Plain,
-    Progress { percent: u8, color: Color },
-    Shimmer { phase: f32, color: Color },
-    Breathe { color: Color },
+    Progress {
+        percent: u8,
+        color: Color,
+    },
+    Shimmer {
+        phase: f32,
+        pace: f32,
+        color: Color,
+    },
+    /// `jolt` is which shake of the blocked rhythm this frame falls in,
+    /// if any.
+    Breathe {
+        color: Color,
+        jolt: Option<u64>,
+    },
 }
 
 /// One window's per-frame chrome geometry.
@@ -436,6 +449,13 @@ pub struct Session {
     pet_covered: bool,
     /// When the pet came back from being covered.
     pet_returned: Option<Instant>,
+    /// Whether the server's client draws comets along the rules.
+    comet: bool,
+    /// The comets and jolts the last frame drawn left room for.
+    comets: Vec<Comet>,
+    jolts: Vec<Jolt>,
+    /// Whether any of them changed between the last two frames.
+    comet_moving: bool,
     transitions: Transitions,
     tx: Sender<ServerEvent>,
     /// Where the session runs when it isn't on this server.
@@ -524,6 +544,10 @@ impl Session {
             pet_cells: None,
             pet_covered: false,
             pet_returned: None,
+            comet: false,
+            comets: Vec::new(),
+            jolts: Vec::new(),
+            comet_moving: false,
             transitions: Transitions::default(),
             tx,
             host: None,
@@ -1104,6 +1128,29 @@ impl Session {
             self.pet = pet;
             self.force_redraw = true;
         }
+    }
+
+    pub fn set_comet(&mut self, comet: bool) {
+        if self.comet != comet {
+            self.comet = comet;
+            self.force_redraw = true;
+        }
+    }
+
+    /// The comets the last frame drawn left room for.
+    pub fn comets(&self) -> &[Comet] {
+        &self.comets
+    }
+
+    /// The jolts the last frame drawn left room for.
+    pub fn jolts(&self) -> &[Jolt] {
+        &self.jolts
+    }
+
+    /// Whether a comet is on the move or a jolt under way, which wants a
+    /// frame's pace.
+    pub fn comet_moving(&self) -> bool {
+        self.comet_moving
     }
 
     /// Where the last frame drawn left room for the pet's image.
@@ -2288,6 +2335,7 @@ impl Session {
                 &self.term_colors,
                 &mut buf,
                 self.view.elapsed,
+                false,
             );
         }
         if self.config.dim_unfocused && id != self.focus {
@@ -2755,6 +2803,7 @@ impl Session {
             // A waiting tab is quiet while its background work runs on.
             let waiting = matches!(status, Some((agent::Status::Waiting, _)));
             let phase = win.active_tab_mut().advance_shimmer(now, waiting);
+            let pace = win.active_tab().shimmer_pace();
             let rule = match (progress, status) {
                 // A program with no agent status still reports progress
                 // on work in flight.
@@ -2764,10 +2813,12 @@ impl Session {
                 },
                 (None, Some((status, Anim::Shimmer))) => Rule::Shimmer {
                     phase,
+                    pace,
                     color: palette.status(status),
                 },
                 (None, Some((status, Anim::Breathe))) => Rule::Breathe {
                     color: palette.status(status),
+                    jolt: pet::blocked_shake(pet::clock()),
                 },
                 (None, _) => Rule::Plain,
             };
@@ -2931,6 +2982,10 @@ impl Session {
         let palette = &config.palette;
         let colors = &self.term_colors;
         let transitions = &mut self.transitions;
+        // A preview is a picture of the session, not the session on screen.
+        let comets =
+            self.comet && !self.previewing && config.progress_indicator == ProgressIndicator::Comet;
+        let mut rules: Vec<(RuleMark, Rect)> = Vec::new();
         let zooming = transitions.zoom_state().map(|z| z.window);
         let hidden = |id: WindowId| {
             self.minimized.contains(&id)
@@ -2957,20 +3012,50 @@ impl Session {
             };
             let unfocused = config.dim_unfocused && chrome.window != self.focus;
             let frame = transitions.live(chrome.window);
+            let mut rule = None;
             let mut paint = |buf: &mut Buffer| {
-                render_tab_bar(chrome, self.focus, config, colors, buf, self.view.elapsed);
+                rule = render_tab_bar(
+                    chrome,
+                    self.focus,
+                    config,
+                    colors,
+                    buf,
+                    self.view.elapsed,
+                    comets,
+                );
                 if unfocused {
                     match transitions.dim_mut(chrome.window) {
                         Some(fade) => {
                             fade.process(Duration::ZERO, buf, win.rect);
+                            // The fade is part-way, so the rule's colors
+                            // aren't known until it settles.
+                            rule = None;
                         }
-                        None => palette::fade(buf, win.rect, palette, colors, palette::DIM),
+                        None => {
+                            palette::fade(buf, win.rect, palette, colors, palette::DIM);
+                            let faded = |c| palette::faded(c, palette, colors, palette::DIM);
+                            rule = rule.take().map(|r| RuleMark {
+                                fg: faded(r.fg),
+                                kind: match r.kind {
+                                    MarkKind::Comet { phase, lead, peak } => MarkKind::Comet {
+                                        phase,
+                                        lead,
+                                        peak: faded(peak),
+                                    },
+                                    jolt @ MarkKind::Jolt { .. } => jolt,
+                                },
+                                ..r
+                            });
+                        }
                     }
                 }
             };
             match frame {
                 Some(frame) => paint(&mut frame.borrow_mut()),
                 None => paint(buf),
+            }
+            if let Some(rule) = rule {
+                rules.push((rule, chrome.tab_bar));
             }
         }
         if let Some(sel) = &self.selection
@@ -3008,6 +3093,29 @@ impl Session {
             }
         }
         transitions.reveal(buf);
+        if !self.previewing {
+            // A transition moves and recolors cells, so nothing under it
+            // is where an image would expect it.
+            let (mut comets, mut jolts) = (Vec::new(), Vec::new());
+            if !transitions.running() {
+                for (rule, bar) in &rules {
+                    match rule_image(rule, *bar, buf) {
+                        Some(RuleImage::Comet(comet)) => comets.push(comet),
+                        Some(RuleImage::Jolt(jolt)) => jolts.push(jolt),
+                        None => {}
+                    }
+                }
+            }
+            self.comet_moving = !jolts.is_empty()
+                || comets.iter().any(|comet| {
+                    self.comets
+                        .iter()
+                        .find(|old| (old.row, &old.bar) == (comet.row, &comet.bar))
+                        .is_some_and(|old| (old.phase, old.lead) != (comet.phase, comet.lead))
+                });
+            self.comets = comets;
+            self.jolts = jolts;
+        }
         if transitions.prune() {
             self.force_redraw = true;
         }
@@ -3243,7 +3351,44 @@ fn render_matches(tab: &Tab, palette: &Palette, buf: &mut Buffer) {
     }
 }
 
-/// Rule brightness marks window focus.
+/// A rule drawn for an image to go over: at rest for a comet to run along,
+/// or blank for a jolt's jagged line.
+struct RuleMark {
+    /// The columns the rule was drawn in, before and after the tabs.
+    cols: [std::ops::Range<u16>; 2],
+    /// What the rule's cells hold while nothing is drawn over them.
+    symbol: char,
+    fg: Color,
+    kind: MarkKind,
+}
+
+enum MarkKind {
+    /// `peak` is the rule's color at the band's center.
+    Comet {
+        phase: f32,
+        lead: u8,
+        peak: Color,
+    },
+    Jolt {
+        step: u64,
+    },
+}
+
+enum RuleImage {
+    Comet(Comet),
+    Jolt(Jolt),
+}
+
+/// A blocked rule's color between and during jolts: its status color,
+/// in the channels the terminal gives it, so cells and image match.
+fn steady(color: Color, colors: &palette::TermColors) -> Color {
+    let (r, g, b) = colors.rgb(color).unwrap_or((170, 170, 170));
+    Color::Rgb(r, g, b)
+}
+
+/// Rule brightness marks window focus. With `comet`, a shimmering rule is
+/// drawn at rest and a breathing one steady, blank while a jolt strikes
+/// it, and returned for the image that goes over it.
 fn render_tab_bar(
     chrome: &Chrome,
     focus: WindowId,
@@ -3251,10 +3396,11 @@ fn render_tab_bar(
     colors: &palette::TermColors,
     buf: &mut Buffer,
     elapsed: Duration,
-) {
+    comet: bool,
+) -> Option<RuleMark> {
     let bar = chrome.tab_bar;
     if bar.height == 0 || bar.width == 0 {
-        return;
+        return None;
     }
     let palette = &config.palette;
     let bg = palette::default_bg(palette, colors);
@@ -3294,21 +3440,29 @@ fn render_tab_bar(
                     (glyph, plain)
                 }
             }
-            Rule::Shimmer { phase, color } => (
+            Rule::Shimmer { color, .. } if comet => (glyph, anim::shimmer_rest(color, bg)),
+            Rule::Shimmer { phase, color, .. } => (
                 glyph,
                 anim::shimmer_at(color, bg, i, bar.width as usize, phase),
             ),
-            Rule::Breathe { color } => (glyph, anim::breathe(color, elapsed)),
+            Rule::Breathe { color, jolt } if comet => (
+                if jolt.is_some() { ' ' } else { glyph },
+                steady(color, colors),
+            ),
+            Rule::Breathe { color, .. } => (glyph, anim::breathe(color, elapsed)),
         };
         (ch, Style::default().fg(color))
     };
     // Badges stop where the bar runs out, but the controls still draw.
+    let lead_start = x;
+    let mut lead_end = x;
     'badges: {
         for _ in 0..2 {
             let (ch, style) = rule_at(x);
             if !put(&mut x, ch, style) {
                 break 'badges;
             }
+            lead_end = x;
         }
         let marker = Style::default().fg(palette.muted);
         if chrome.more_left && !(put(&mut x, ' ', marker) && put(&mut x, '‹', marker)) {
@@ -3417,6 +3571,71 @@ fn render_tab_bar(
             }
         }
     }
+    if !(comet && animated) {
+        return None;
+    }
+    let cols = [lead_start..lead_end, indicators_end..badges_end];
+    match chrome.rule {
+        Rule::Shimmer { phase, pace, color } => Some(RuleMark {
+            cols,
+            symbol: glyph,
+            fg: anim::shimmer_rest(color, bg),
+            kind: MarkKind::Comet {
+                phase,
+                lead: comet::lead(pace),
+                peak: anim::shimmer_peak(color),
+            },
+        }),
+        Rule::Breathe {
+            color,
+            jolt: Some(step),
+        } => Some(RuleMark {
+            cols,
+            symbol: ' ',
+            fg: steady(color, colors),
+            kind: MarkKind::Jolt { step },
+        }),
+        _ => None,
+    }
+}
+
+/// The image for a rule drawn along `bar`, over the columns of `buf` that
+/// still hold what the rule put there.
+fn rule_image(rule: &RuleMark, bar: Rect, buf: &Buffer) -> Option<RuleImage> {
+    let mut symbol_buf = [0; 4];
+    let symbol: &str = rule.symbol.encode_utf8(&mut symbol_buf);
+    let mut runs: Vec<std::ops::Range<u16>> = Vec::new();
+    for x in rule.cols.iter().cloned().flatten() {
+        let shows = buf.cell(Position::new(x, bar.y)).is_some_and(|cell| {
+            cell.symbol() == symbol && cell.fg == rule.fg && cell.modifier.is_empty()
+        });
+        if !shows {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.end == x => run.end = x + 1,
+            _ => runs.push(x..x + 1),
+        }
+    }
+    if runs.is_empty() {
+        return None;
+    }
+    Some(match rule.kind {
+        MarkKind::Comet { phase, lead, peak } => RuleImage::Comet(Comet {
+            row: bar.y,
+            bar: bar.left()..bar.right(),
+            runs,
+            phase,
+            lead,
+            color: palette::rgb(peak)?,
+        }),
+        MarkKind::Jolt { step } => RuleImage::Jolt(Jolt {
+            row: bar.y,
+            runs,
+            step,
+            color: palette::rgb(rule.fg)?,
+        }),
+    })
 }
 
 /// The same keys the prefixed move-tab bindings use.
@@ -3917,13 +4136,168 @@ fn cell_color(attr: ColorAttribute) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::layout::Position;
+    use std::time::Duration;
+
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::{Position, Rect};
+    use ratatui::style::Color;
 
     use super::{
-        TabDrag, allocate_name_widths, drop_target, moved_index, summary_text, title_widths,
-        truncate_name, visible_run,
+        Chrome, Rule, RuleImage, TabBadge, TabDrag, allocate_name_widths, drop_target, moved_index,
+        render_tab_bar, rule_image, summary_text, title_widths, truncate_name, visible_run,
     };
     use crate::server::agent::Status;
+    use crate::server::config::Config;
+    use crate::server::palette;
+
+    fn chrome_with(rule: Rule, scroll: Option<String>) -> Chrome {
+        Chrome {
+            window: 0,
+            tab_bar: Rect::new(0, 0, 30, 1),
+            tabs: vec![TabBadge {
+                index: 0,
+                active: true,
+                name: "zsh".to_string(),
+                yanked: false,
+                activity: None,
+                agent: None,
+                span: 2..9,
+            }],
+            more_left: false,
+            more_right: false,
+            scroll,
+            rule,
+            controls: Some(Rect::new(24, 0, 6, 1)),
+            maximized: false,
+            hover: None,
+        }
+    }
+
+    fn shimmering_chrome(scroll: Option<String>) -> Chrome {
+        let rule = Rule::Shimmer {
+            phase: 0.5,
+            pace: 0.5,
+            color: Color::Rgb(200, 100, 0),
+        };
+        chrome_with(rule, scroll)
+    }
+
+    /// The tab bar drawn with images on, and the image its rule takes.
+    fn drawn_rule(chrome: &Chrome) -> (Buffer, Option<RuleImage>) {
+        let config = Config::default();
+        let colors = palette::TermColors::default();
+        let mut buf = Buffer::empty(chrome.tab_bar);
+        let rule = render_tab_bar(chrome, 0, &config, &colors, &mut buf, Duration::ZERO, true);
+        let image = rule.and_then(|rule| rule_image(&rule, chrome.tab_bar, &buf));
+        (buf, image)
+    }
+
+    #[test]
+    fn comet_rule_rests_and_runs_only_over_the_rule() {
+        let chrome = shimmering_chrome(Some(" scroll ".to_string()));
+        let (buf, image) = drawn_rule(&chrome);
+        let Some(RuleImage::Comet(comet)) = image else {
+            panic!("a shimmering rule takes a comet");
+        };
+        let fg = |x: u16| buf.cell(Position::new(x, 0)).expect("in the bar").fg;
+        assert_eq!(fg(0), fg(10), "no band sweeps the rule");
+        // The tab's badge, the scroll label, and the controls are left out.
+        assert_eq!(comet.runs, vec![0..2, 9..16]);
+        assert_eq!(comet.bar, 0..30);
+        assert_eq!(comet.color, (200, 100, 0));
+        assert_eq!(comet.phase, 0.5);
+        assert_eq!(comet.lead, crate::server::comet::STEPS / 2);
+    }
+
+    #[test]
+    fn comet_leaves_rule_that_something_was_drawn_over() {
+        let config = Config::default();
+        let colors = palette::TermColors::default();
+        let chrome = shimmering_chrome(None);
+        let mut buf = Buffer::empty(chrome.tab_bar);
+        let rule = render_tab_bar(&chrome, 0, &config, &colors, &mut buf, Duration::ZERO, true)
+            .expect("a shimmering rule takes a comet");
+        for x in 12..18 {
+            buf.cell_mut(Position::new(x, 0))
+                .expect("in the bar")
+                .reset();
+        }
+        let Some(RuleImage::Comet(comet)) = rule_image(&rule, chrome.tab_bar, &buf) else {
+            panic!("some rule shows");
+        };
+        assert_eq!(comet.runs, vec![0..2, 9..12, 18..24]);
+    }
+
+    #[test]
+    fn blocked_rule_is_steady_and_goes_blank_for_a_jolt() {
+        let color = Color::Rgb(200, 0, 0);
+        let calm = chrome_with(Rule::Breathe { color, jolt: None }, None);
+        let (buf, image) = drawn_rule(&calm);
+        assert!(image.is_none(), "nothing is drawn between jolts");
+        let cell =
+            |buf: &Buffer, x: u16| buf.cell(Position::new(x, 0)).expect("in the bar").clone();
+        assert_eq!((cell(&buf, 12).symbol(), cell(&buf, 12).fg), ("─", color));
+
+        let struck = chrome_with(
+            Rule::Breathe {
+                color,
+                jolt: Some(7),
+            },
+            Some(" scroll ".to_string()),
+        );
+        let (buf, image) = drawn_rule(&struck);
+        let Some(RuleImage::Jolt(jolt)) = image else {
+            panic!("a struck rule takes a jolt");
+        };
+        assert_eq!(cell(&buf, 12).symbol(), " ");
+        assert_eq!(jolt.runs, vec![0..2, 9..16]);
+        assert_eq!((jolt.step, jolt.color), (7, (200, 0, 0)));
+    }
+
+    #[test]
+    fn blocked_rule_breathes_without_images() {
+        let config = Config::default();
+        let colors = palette::TermColors::default();
+        let rule = Rule::Breathe {
+            color: Color::Rgb(200, 0, 0),
+            jolt: Some(7),
+        };
+        let chrome = chrome_with(rule, None);
+        let mut buf = Buffer::empty(chrome.tab_bar);
+        let rule = render_tab_bar(
+            &chrome,
+            0,
+            &config,
+            &colors,
+            &mut buf,
+            Duration::ZERO,
+            false,
+        );
+        assert!(rule.is_none());
+        let cell = buf.cell(Position::new(12, 0)).expect("in the bar");
+        assert_eq!(cell.symbol(), "─");
+        assert_ne!(cell.fg, Color::Rgb(200, 0, 0), "it is mid-breath");
+    }
+
+    #[test]
+    fn rule_keeps_its_band_without_a_comet() {
+        let config = Config::default();
+        let colors = palette::TermColors::default();
+        let chrome = shimmering_chrome(None);
+        let mut buf = Buffer::empty(chrome.tab_bar);
+        let rule = render_tab_bar(
+            &chrome,
+            0,
+            &config,
+            &colors,
+            &mut buf,
+            Duration::ZERO,
+            false,
+        );
+        assert!(rule.is_none());
+        let fg = |x: u16| buf.cell(Position::new(x, 0)).expect("in the bar").fg;
+        assert_ne!(fg(10), fg(15), "the band lights the rule's middle");
+    }
 
     #[test]
     fn titles_that_fit_keep_their_full_names() {
