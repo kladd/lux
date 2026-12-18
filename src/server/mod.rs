@@ -2446,22 +2446,18 @@ impl Server {
         None
     }
 
-    /// Agent tabs across every session per group, empty groups included,
-    /// with waiting counted as working.
+    /// Agent tabs across every session per state, empty states included.
     fn agent_summary(&self) -> Vec<(agent::Status, usize)> {
         let now = std::time::Instant::now();
         let groups = [
             agent::Status::Working,
+            agent::Status::Waiting,
             agent::Status::Blocked,
             agent::Status::Done,
             agent::Status::Idle,
         ];
-        let mut counts = [0; 4];
+        let mut counts = [0; 5];
         for status in self.sessions.values().flat_map(|s| s.agent_statuses(now)) {
-            let status = match status {
-                agent::Status::Waiting => agent::Status::Working,
-                s => s,
-            };
             if let Some(i) = groups.iter().position(|&g| g == status) {
                 counts[i] += 1;
             }

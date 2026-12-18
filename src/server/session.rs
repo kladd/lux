@@ -2521,7 +2521,11 @@ impl Session {
             || self.connecting.is_some()
             || self.pet.is_some()
             || self.summary.iter().any(|&(state, count)| {
-                count > 0 && matches!(state, agent::Status::Working | agent::Status::Blocked)
+                count > 0
+                    && matches!(
+                        state,
+                        agent::Status::Working | agent::Status::Waiting | agent::Status::Blocked
+                    )
             })
             || self.transitions.running()
             || self.windows.values().any(|w| {
@@ -3641,7 +3645,9 @@ fn render_status(
             for (j, ch) in group.chars().enumerate() {
                 let fg = match (count, state) {
                     (0, _) => palette.dim,
-                    (_, agent::Status::Working) => anim::shimmer(color, bar, j, len, elapsed),
+                    (_, agent::Status::Working | agent::Status::Waiting) => {
+                        anim::shimmer(color, bar, j, len, elapsed)
+                    }
                     (_, agent::Status::Blocked) => anim::breathe(color, elapsed),
                     _ => color,
                 };
@@ -3676,10 +3682,11 @@ fn render_status(
     }
 }
 
-/// One summary group, e.g. `! 1`; waiting counts as in progress.
+/// One summary group, e.g. `! 1`.
 fn summary_group(state: agent::Status, count: usize) -> String {
     let glyph = match state {
-        agent::Status::Working | agent::Status::Waiting => '⋯',
+        agent::Status::Working => '⋯',
+        agent::Status::Waiting => '◷',
         agent::Status::Blocked => '!',
         agent::Status::Done => '✓',
         agent::Status::Idle => '◇',
@@ -3940,11 +3947,12 @@ mod tests {
     fn the_agent_summary_pairs_each_glyph_with_its_count() {
         let counts = [
             (Status::Working, 2),
+            (Status::Waiting, 1),
             (Status::Blocked, 0),
             (Status::Done, 3),
             (Status::Idle, 4),
         ];
-        assert_eq!(summary_text(&counts), "⋯ 2  ! 0  ✓ 3  ◇ 4");
+        assert_eq!(summary_text(&counts), "⋯ 2  ◷ 1  ! 0  ✓ 3  ◇ 4");
     }
 
     /// Widths 6, 12, 6.

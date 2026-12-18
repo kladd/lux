@@ -35,6 +35,7 @@ pub enum AgentKind {
 /// The states that call for a motion cue, least pressing first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Urgency {
+    Waiting,
     Working,
     Done,
     Blocked,
@@ -45,6 +46,7 @@ impl Urgency {
     /// for it.
     pub fn visual(self) -> (Status, Anim) {
         match self {
+            Urgency::Waiting => (Status::Waiting, Anim::Shimmer),
             Urgency::Working => (Status::Working, Anim::Shimmer),
             Urgency::Done => (Status::Done, Anim::Shimmer),
             Urgency::Blocked => (Status::Blocked, Anim::Breathe),
@@ -637,9 +639,10 @@ impl Tracker {
     pub fn urgency(&self) -> Option<Urgency> {
         match (self.displayed, self.seen) {
             (AgentState::Working, _) => Some(Urgency::Working),
+            (AgentState::Waiting, _) => Some(Urgency::Waiting),
             (AgentState::Blocked, _) => Some(Urgency::Blocked),
             (AgentState::Idle, false) => Some(Urgency::Done),
-            (AgentState::Idle, true) | (AgentState::Waiting, _) => None,
+            (AgentState::Idle, true) => None,
         }
     }
 
@@ -692,9 +695,10 @@ mod tests {
     }
 
     #[test]
-    fn urgency_ranks_blocked_over_done_over_working() {
+    fn urgency_ranks_blocked_over_done_over_working_over_waiting() {
         assert!(Urgency::Blocked > Urgency::Done);
         assert!(Urgency::Done > Urgency::Working);
+        assert!(Urgency::Working > Urgency::Waiting);
         assert_eq!(
             [Urgency::Working, Urgency::Blocked, Urgency::Done]
                 .into_iter()
@@ -710,6 +714,8 @@ mod tests {
         assert_eq!(tracker.urgency(), None);
         tracker.observe(AgentState::Working, now);
         assert_eq!(tracker.urgency(), Some(Urgency::Working));
+        tracker.observe(AgentState::Waiting, now);
+        assert_eq!(tracker.urgency(), Some(Urgency::Waiting));
         tracker.observe(AgentState::Blocked, now);
         assert_eq!(tracker.urgency(), Some(Urgency::Blocked));
         tracker.observe(AgentState::Idle, now);
@@ -836,7 +842,7 @@ mod tests {
         tracker.observe(AgentState::Waiting, now);
         assert!(tracker.busy());
         assert!(!tracker.needs_attention());
-        assert_eq!(tracker.urgency(), None);
+        assert_eq!(tracker.urgency(), Some(Urgency::Waiting));
         let visual = tracker.visual(now + Duration::from_secs(5));
         assert_eq!(visual.text, "[waiting 5s]");
         assert_eq!(visual.status, Status::Waiting);

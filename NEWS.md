@@ -1,5 +1,10 @@
 # News
 
+## 2026-12-17
+
+- Waiting agent tabs shimmer light blue in the switcher and get their
+  own `◷` count in the status line.
+
 ## 2026-12-06
 
 - In the session switcher, left/right (or `h`/`l`) step through the tabs
