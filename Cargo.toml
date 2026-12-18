@@ -40,9 +40,9 @@ toml = { version = "1", features = ["preserve_order"] }
 # wezterm crates pinned to a single commit; termwiz must be
 # the same rev because its types appear in wezterm-term's public API.
 # use_serde: screen lines and input events cross the remote-host protocol.
-portable-pty = { git = "https://github.com/wezterm/wezterm", rev = "4fbd6b8e90e2326b8e25c589768f98bd71ddd047" }
-termwiz = { git = "https://github.com/wezterm/wezterm", rev = "4fbd6b8e90e2326b8e25c589768f98bd71ddd047", features = ["use_serde"] }
-wezterm-term = { git = "https://github.com/wezterm/wezterm", rev = "4fbd6b8e90e2326b8e25c589768f98bd71ddd047", features = ["use_serde"] }
+portable-pty = { git = "https://github.com/wezterm/wezterm", rev = "d8534fdfc9c359c2053c0cc331fadabfaf2570f9" }
+termwiz = { git = "https://github.com/wezterm/wezterm", rev = "d8534fdfc9c359c2053c0cc331fadabfaf2570f9", features = ["use_serde"] }
+wezterm-term = { git = "https://github.com/wezterm/wezterm", rev = "d8534fdfc9c359c2053c0cc331fadabfaf2570f9", features = ["use_serde"] }
 
 # libproc and sysctl process inspection, standing in for /proc.
 [target.'cfg(target_os = "macos")'.dependencies]
