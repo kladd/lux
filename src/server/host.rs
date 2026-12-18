@@ -930,6 +930,7 @@ mod tests {
             clipboard: None,
             next_session_id: 0,
             save_deadline: None,
+            last_render: std::time::Instant::now(),
             last_saved: None,
             tx,
             hosts: BTreeMap::new(),

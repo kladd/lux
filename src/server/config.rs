@@ -32,15 +32,15 @@ impl RuleStyle {
     }
 }
 
-/// How a tab bar's rule shows that its tab's agent is at work.
+/// How a tab bar's rule shows the state of its tab's agent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ProgressIndicator {
-    /// An image running along the rule, where the terminal draws kitty
-    /// graphics, and the band elsewhere.
+    /// Images over the rule, where the terminal draws kitty graphics, and
+    /// the rule's own characters elsewhere.
     #[default]
-    Comet,
-    /// The shimmer band, in the rule's own characters.
-    Cells,
+    Graphic,
+    /// The rule's own characters, recolored.
+    Text,
 }
 
 /// How the first frame after attaching is revealed.
@@ -254,7 +254,7 @@ pub fn values(key: &str) -> &'static [&'static str] {
         | "layout-transitions" | "sidebar" | "grid-mouse" | "pet" => &["true", "false"],
         "osc-titles" => &["none", "agents", "all"],
         "rule-style" => &["rule", "dots"],
-        "progress-indicator" => &["comet", "cells"],
+        "progress-indicator" => &["graphic", "text"],
         "palette" => &["default"],
         "attach-style" => &[
             "none",
@@ -311,11 +311,11 @@ fn apply(config: &mut Config, key: &str, value: &toml::Value) -> bool {
         ("osc-titles", Some("all")) => config.osc_titles = OscTitles::All,
         ("rule-style", Some("rule")) => config.rule_style = RuleStyle::Rule,
         ("rule-style", Some("dots")) => config.rule_style = RuleStyle::Dots,
-        ("progress-indicator", Some("comet")) => {
-            config.progress_indicator = ProgressIndicator::Comet;
+        ("progress-indicator", Some("graphic")) => {
+            config.progress_indicator = ProgressIndicator::Graphic;
         }
-        ("progress-indicator", Some("cells")) => {
-            config.progress_indicator = ProgressIndicator::Cells;
+        ("progress-indicator", Some("text")) => {
+            config.progress_indicator = ProgressIndicator::Text;
         }
         ("palette", name) => match name.and_then(Palette::named) {
             Some(palette) => config.palette = palette,
@@ -440,20 +440,20 @@ mod tests {
     }
 
     #[test]
-    fn progress_indicator_option_parses_and_defaults_to_comet() {
+    fn progress_indicator_option_parses_and_defaults_to_graphic() {
         let parse = |text: &str| from_toml(text, "test").progress_indicator;
-        assert_eq!(parse(""), ProgressIndicator::Comet);
+        assert_eq!(parse(""), ProgressIndicator::Graphic);
         assert_eq!(
-            parse("progress-indicator = \"cells\""),
-            ProgressIndicator::Cells
+            parse("progress-indicator = \"text\""),
+            ProgressIndicator::Text
         );
         assert_eq!(
-            parse("progress-indicator = \"comet\""),
-            ProgressIndicator::Comet
+            parse("progress-indicator = \"graphic\""),
+            ProgressIndicator::Graphic
         );
         assert_eq!(
             parse("progress-indicator = \"band\""),
-            ProgressIndicator::Comet
+            ProgressIndicator::Graphic
         );
     }
 

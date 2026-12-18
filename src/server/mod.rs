@@ -4,10 +4,10 @@
 pub mod agent;
 pub mod anim;
 pub mod auto;
-pub mod comet;
 pub mod config;
 pub mod ex;
 pub mod find;
+pub mod graphics;
 pub mod grid;
 pub mod host;
 pub mod input;
@@ -148,8 +148,10 @@ struct Client {
     /// Where the pet's image was last written and a hash of it, so an
     /// unchanged frame isn't sent again.
     pet: Option<(Rect, u64)>,
-    /// The comet images the terminal holds and where they sit.
-    comets: comet::Drawn,
+    /// The rule and list images the terminal holds and where they sit.
+    rules: graphics::Drawn,
+    /// The images the session list last drawn left room for.
+    entries: Vec<graphics::Graphic>,
 }
 
 /// A press on a session list row, which becomes a drag once it leaves it.
@@ -267,6 +269,7 @@ pub fn run(resume: Option<(RawFd, RawFd)>) -> i32 {
         clipboard: arboard::Clipboard::new().ok(),
         next_session_id: 0,
         save_deadline: None,
+        last_render: std::time::Instant::now(),
         last_saved: None,
         tx,
         hosts: BTreeMap::new(),
@@ -305,6 +308,7 @@ pub fn run(resume: Option<(RawFd, RawFd)>) -> i32 {
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => return 0,
         };
+        let quiet = event.is_none();
         if let Some(event) = event {
             server.handle(event);
             // Coalesce whatever else is already pending into this frame.
@@ -323,7 +327,12 @@ pub fn run(resume: Option<(RawFd, RawFd)>) -> i32 {
         server.sync_host_colors();
         server.pump_hub();
         server.tick_save();
-        server.render_all();
+        // Between the timed frames only the list's images move.
+        if quiet && server.entries_only() {
+            server.animate_entries();
+        } else {
+            server.render_all();
+        }
     }
 }
 
@@ -453,6 +462,8 @@ struct Server {
     clipboard: Option<arboard::Clipboard>,
     next_session_id: SessionId,
     save_deadline: Option<std::time::Instant>,
+    /// When every client was last drawn in full.
+    last_render: std::time::Instant,
     last_saved: Option<String>,
     tx: Sender<ServerEvent>,
     /// Hosts whose sessions this server adopted.
@@ -506,12 +517,47 @@ impl Server {
     }
 
     fn needs_frame_tick(&self) -> bool {
+        self.frame_redraw()
+            || self.clients.values().any(|c| {
+                c.entries
+                    .iter()
+                    .any(|g| matches!(g, graphics::Graphic::Sheen(_)))
+            })
+    }
+
+    /// Whether something on screen has to be drawn again every frame.
+    fn frame_redraw(&self) -> bool {
         self.any_shown(Session::has_transition)
             || self.clients.values().any(|c| {
                 self.sessions
                     .get(&c.attached)
-                    .is_some_and(Session::comet_moving)
+                    .is_some_and(Session::rules_moving)
             })
+    }
+
+    /// Whether a pass this soon after the last full one has nothing to do
+    /// but move the session lists' images.
+    fn entries_only(&self) -> bool {
+        self.last_render.elapsed() < TICK && !self.frame_redraw()
+    }
+
+    /// Moves each client's images to where the clock has them, leaving
+    /// the cells as they were last drawn.
+    fn animate_entries(&mut self) {
+        let Server {
+            sessions,
+            clients,
+            config,
+            ..
+        } = self;
+        for client in clients.values_mut() {
+            let sidebar = sidebar_width(config, term::fd_size(&client.raw_out));
+            let rules = sessions
+                .get(&client.attached)
+                .filter(|_| pet_view(client, sidebar))
+                .map_or(&[][..], Session::rules);
+            draw_rules(client, rules);
+        }
     }
 
     fn tick_agents(&mut self) {
@@ -726,7 +772,7 @@ impl Server {
                 hide_pet(client);
                 // The cells may be a new size, and the images were drawn
                 // for the old one.
-                comet::forget(&mut client.comets);
+                graphics::forget(&mut client.rules);
                 if let Some(session) = self.sessions.get_mut(&client.attached) {
                     session.set_area(session_area(&self.config, size));
                 }
@@ -887,7 +933,8 @@ impl Server {
                 kitty: false,
                 cell_px: None,
                 pet: None,
-                comets: comet::Drawn::default(),
+                rules: graphics::Drawn::default(),
+                entries: Vec::new(),
             },
         );
     }
@@ -2538,17 +2585,17 @@ impl Server {
         for (sid, session) in self.sessions.iter_mut() {
             session.set_pet(pets.get(sid).copied());
         }
-        let comets: Vec<SessionId> = self
+        let graphics: Vec<SessionId> = self
             .clients
             .values()
             .filter(|c| {
                 let sidebar = sidebar_width(&self.config, term::fd_size(&c.raw_out));
-                comet_cell(c).is_some() && pet_view(c, sidebar)
+                graphics_cell(c).is_some() && pet_view(c, sidebar)
             })
             .map(|c| c.attached)
             .collect();
         for (sid, session) in self.sessions.iter_mut() {
-            session.set_comet(comets.contains(sid));
+            session.set_rule_graphics(graphics.contains(sid));
         }
         let Server {
             sessions,
@@ -2560,6 +2607,7 @@ impl Server {
         } = self;
         for client in clients.values_mut() {
             let sidebar = sidebar_width(config, term::fd_size(&client.raw_out));
+            client.entries.clear();
             if client.finder.is_some() {
                 render_finder(client, sessions, hosts, config);
             } else if client.grid.is_some() {
@@ -2589,12 +2637,13 @@ impl Server {
                 (Some((rect, fade)), Some(mood)) => draw_pet(client, config, rect, mood, fade),
                 _ => hide_pet(client),
             }
-            let (comets, jolts) = sessions
+            let rules = sessions
                 .get(&client.attached)
                 .filter(|_| pet_view(client, sidebar))
-                .map_or((&[][..], &[][..]), |s| (s.comets(), s.jolts()));
-            draw_comets(client, comets, jolts);
+                .map_or(&[][..], Session::rules);
+            draw_rules(client, rules);
         }
+        self.last_render = now;
     }
 }
 
@@ -2618,22 +2667,33 @@ fn pet_view(client: &Client, sidebar: u16) -> bool {
         && client.host_choice.is_none()
 }
 
-/// The client's cell size in pixels, if its terminal draws the images a
-/// comet is made of.
-fn comet_cell(client: &Client) -> Option<(u16, u16)> {
+/// The client's cell size in pixels, if its terminal draws the images
+/// that go over a rule.
+fn graphics_cell(client: &Client) -> Option<(u16, u16)> {
     client
         .cell_px
         .or_else(|| term::fd_cell_pixels(&client.raw_out))
         .filter(|_| client.kitty)
 }
 
-/// Moves the client's rule images to where `comets` and `jolts` are,
-/// deleting the ones no longer shown.
-fn draw_comets(client: &mut Client, comets: &[comet::Comet], jolts: &[comet::Jolt]) {
-    let Some(cell) = comet_cell(client) else {
+/// The background a veil over the client's session list would be drawn
+/// in, if its terminal draws images, has said what its background is, and
+/// the config asks for them.
+fn entry_veil(client: &Client, config: &Config) -> Option<(u8, u8, u8)> {
+    graphics_cell(client)
+        .filter(|_| config.progress_indicator == config::ProgressIndicator::Graphic)
+        .and(client.colors.bg)
+}
+
+/// Moves the client's images to where `rules` and its session list's
+/// entries have them, deleting the ones no longer shown.
+fn draw_rules(client: &mut Client, rules: &[graphics::Graphic]) {
+    let Some(cell) = graphics_cell(client) else {
         return;
     };
-    let out = comet::update(&mut client.comets, comets, jolts, cell);
+    graphics::retime(&mut client.entries, anim::elapsed());
+    let all: Vec<graphics::Graphic> = rules.iter().chain(&client.entries).cloned().collect();
+    let out = graphics::update(&mut client.rules, &all, cell);
     if !out.is_empty() {
         let _ = client.raw_out.write_all(out.as_bytes());
         let _ = client.raw_out.flush();
@@ -2876,10 +2936,15 @@ fn render_session_list(
     rows: &[SwitcherRow],
     highlight: usize,
     focused: bool,
-    config: &Config,
-    colors: &palette::TermColors,
-) {
+    look: &ListLook,
+) -> Vec<EntryMark> {
+    let ListLook {
+        config,
+        colors,
+        veil,
+    } = *look;
     let palette = &config.palette;
+    let mut marks = Vec::new();
     let elapsed = anim::elapsed();
     let default_bg = palette::default_bg(palette, colors);
     let mark = if focused {
@@ -2942,21 +3007,36 @@ fn render_session_list(
         });
         let text = format!(" {} ", entry.text);
         let len = text.chars().count();
+        let reversed = focused && i == highlight && urgency.is_some();
+        // A veil sinks letters into the default background, which a
+        // reversed or carried row doesn't have.
+        let look =
+            veil.filter(|_| !reversed && !entry.dragged)
+                .and_then(|bg| match (anim, urgency) {
+                    (Anim::None, _) => None,
+                    (Anim::Shimmer, Some(agent::Urgency::Waiting)) => Some(EntryLook::Wash(bg)),
+                    (Anim::Shimmer, _) => Some(EntryLook::Sheen(bg)),
+                    (Anim::Breathe, _) => colors.rgb(color).map(EntryLook::Glow),
+                });
+        let fg_at = |j: usize| match (anim, look) {
+            (Anim::None, _) => color,
+            // The veil does the dimming.
+            (Anim::Shimmer, Some(_)) => color,
+            (Anim::Shimmer, None) => anim::shimmer(color, default_bg, j, len, elapsed),
+            (Anim::Breathe, _) => anim::breathe(color, elapsed),
+        };
+        let mut shown = String::new();
         for (j, ch) in text.chars().enumerate() {
             let x = area.x + indent + j as u16;
             if x >= area.x + list_w {
                 break;
             }
-            let fg = match anim {
-                Anim::None => color,
-                Anim::Shimmer => anim::shimmer(color, default_bg, j, len, elapsed),
-                Anim::Breathe => anim::breathe(color, elapsed),
-            };
+            let fg = fg_at(j);
             // Explicit colors, since some terminals reverse a default
             // background into the default foreground.
             let style = if entry.dragged {
                 carried
-            } else if focused && i == highlight && urgency.is_some() {
+            } else if reversed {
                 Style::default().fg(default_bg).bg(fg)
             } else {
                 Style::default().fg(fg).add_modifier(modifier)
@@ -2965,6 +3045,16 @@ fn render_session_list(
                 dst.set_char(ch);
                 dst.set_style(style);
             }
+            shown.push(ch);
+        }
+        if let Some(look) = look {
+            marks.push(EntryMark {
+                at: Position::new(area.x + indent, y),
+                text: shown,
+                fg: fg_at(0),
+                modifier,
+                look,
+            });
         }
     }
     if area.width > list_w {
@@ -2976,6 +3066,91 @@ fn render_session_list(
             }
         }
     }
+    marks
+}
+
+/// How a client's session list is drawn. `veil` is the background its
+/// entries' images sink their letters into, where it draws them.
+struct ListLook<'a> {
+    config: &'a Config,
+    colors: &'a palette::TermColors,
+    veil: Option<(u8, u8, u8)>,
+}
+
+/// A session list entry drawn for images to go around.
+struct EntryMark {
+    at: Position,
+    /// The entry's characters as drawn, with their color and modifier.
+    text: String,
+    fg: ratatui::style::Color,
+    modifier: Modifier,
+    look: EntryLook,
+}
+
+/// The images an entry takes, with the color they are drawn in: the
+/// terminal's background for the veils, the status color for the glow.
+#[derive(Clone, Copy)]
+enum EntryLook {
+    Sheen((u8, u8, u8)),
+    Wash((u8, u8, u8)),
+    Glow((u8, u8, u8)),
+}
+
+/// The images for `marks`, each over the columns of `buf` that still hold
+/// what its entry put there. The clock sets their motion when drawn.
+fn entry_graphics(marks: &[EntryMark], buf: &Buffer) -> Vec<graphics::Graphic> {
+    let mut out = Vec::new();
+    for mark in marks {
+        let mut runs: Vec<std::ops::Range<u16>> = Vec::new();
+        let mut symbol = [0; 4];
+        let cells = mark.text.chars().take(usize::from(graphics::ENTRY));
+        for (j, ch) in cells.enumerate() {
+            let x = mark.at.x + j as u16;
+            let shows = buf.cell(Position::new(x, mark.at.y)).is_some_and(|cell| {
+                cell.symbol() == ch.encode_utf8(&mut symbol)
+                    && cell.fg == mark.fg
+                    && cell.bg == ratatui::style::Color::Reset
+                    && cell.modifier == mark.modifier
+            });
+            if !shows {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(run) if run.end == x => run.end = x + 1,
+                _ => runs.push(x..x + 1),
+            }
+        }
+        if runs.is_empty() {
+            continue;
+        }
+        let row = mark.at.y;
+        let len = mark.text.chars().count().min(usize::from(graphics::ENTRY)) as u16;
+        let span = mark.at.x..mark.at.x + len;
+        out.push(match mark.look {
+            EntryLook::Sheen(bg) => graphics::Graphic::Sheen(graphics::Sheen {
+                row,
+                span,
+                runs,
+                phase: 0.0,
+                bg,
+            }),
+            EntryLook::Wash(bg) => graphics::Graphic::Wash(graphics::Wash {
+                row,
+                span,
+                runs,
+                at: 0,
+                bg,
+            }),
+            EntryLook::Glow(color) => graphics::Graphic::Glow(graphics::Glow {
+                row,
+                span,
+                runs,
+                level: 0,
+                color,
+            }),
+        });
+    }
+    out
 }
 
 /// Underlines the row above the gap a dragged row would drop into; the
@@ -3041,14 +3216,21 @@ fn render_with_sidebar(
         .unwrap_or(0)
         .min(sessions.len().saturating_sub(1));
     let (rows, highlight) = list_view(sessions, hosts, order, client.list_drag.as_ref(), highlight);
+    let veil = entry_veil(client, config);
     let Client {
         terminal,
         new_session,
         host_choice,
         colors,
         attached,
+        entries,
         ..
     } = client;
+    let look = ListLook {
+        config,
+        colors,
+        veil,
+    };
     let Some(session) = sessions.get_mut(attached) else {
         return;
     };
@@ -3062,8 +3244,9 @@ fn render_with_sidebar(
             ..area
         };
         clear_region(buf, sidebar);
-        render_session_list(buf, sidebar, &rows, highlight, focused, config, colors);
+        let marks = render_session_list(buf, sidebar, &rows, highlight, focused, &look);
         render_switcher_prompts(buf, area, new_session, host_choice, hosts, palette);
+        *entries = entry_graphics(&marks, buf);
     });
 }
 
@@ -3079,15 +3262,22 @@ fn render_switcher(
     let highlight = highlight.min(sessions.len().saturating_sub(1));
     let highlighted_sid = switcher_order(sessions, order).get(highlight).copied();
     let (rows, highlight) = list_view(sessions, hosts, order, client.list_drag.as_ref(), highlight);
+    let veil = entry_veil(client, config);
     let Client {
         terminal,
         new_session,
         host_choice,
         colors,
         attached,
+        entries,
         ..
     } = client;
     let colors = *colors;
+    let look = ListLook {
+        config,
+        colors: &colors,
+        veil,
+    };
     let attached = *attached;
     let _ = terminal.draw(|frame| {
         let area = frame.area();
@@ -3099,7 +3289,7 @@ fn render_switcher(
             height: area.height.saturating_sub(1),
             ..area
         };
-        render_session_list(buf, above, &rows, highlight, true, config, &colors);
+        let marks = render_session_list(buf, above, &rows, highlight, true, &look);
         if area.width > list_w {
             let preview = Rect {
                 x: area.x + list_w + 1,
@@ -3123,6 +3313,7 @@ fn render_switcher(
             palette::shadow(buf, panel, above, palette, &colors);
         }
         render_switcher_prompts(buf, area, new_session, host_choice, hosts, palette);
+        *entries = entry_graphics(&marks, buf);
     });
 }
 
@@ -3283,6 +3474,7 @@ fn osc52_copy(out: &mut File, text: &str) {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
 
@@ -3304,6 +3496,133 @@ mod tests {
             offline: false,
             dragged: false,
         }
+    }
+
+    fn entry(text: &str, urgency: agent::Urgency) -> SwitcherRow {
+        SwitcherRow::Session(SwitcherEntry {
+            sid: 0,
+            host: None,
+            text: text.into(),
+            urgency: Some(urgency),
+            offline: false,
+            dragged: false,
+        })
+    }
+
+    /// The list drawn in a 30-column area, and the images it takes.
+    fn drawn_list(
+        rows: &[SwitcherRow],
+        highlight: usize,
+        veil: Option<(u8, u8, u8)>,
+    ) -> (Buffer, Vec<graphics::Graphic>) {
+        let config = Config::default();
+        let colors = palette::TermColors::default();
+        let look = ListLook {
+            config: &config,
+            colors: &colors,
+            veil,
+        };
+        let area = Rect::new(0, 0, 30, 8);
+        let mut buf = Buffer::empty(area);
+        let marks = render_session_list(&mut buf, area, rows, highlight, true, &look);
+        let graphics = entry_graphics(&marks, &buf);
+        (buf, graphics)
+    }
+
+    #[test]
+    fn list_entries_take_a_look_for_each_state() {
+        use agent::Urgency;
+        let rows = [
+            session(9, None),
+            entry("build", Urgency::Working),
+            entry("tests", Urgency::Waiting),
+            entry("deploy", Urgency::Blocked),
+            entry("docs", Urgency::Done),
+        ];
+        let bg = (30, 30, 46);
+        let (buf, graphics) = drawn_list(&rows, 0, Some(bg));
+        let fg = |x: u16, y: u16| buf.cell(Position::new(x, y)).expect("in the list").fg;
+        let config = Config::default();
+        // Under a veil the letters keep their whole color.
+        let working = config.palette.status(agent::Status::Working);
+        assert!((0..7).all(|x| fg(x, 2) == working));
+        let looks: Vec<(&str, u16, std::ops::Range<u16>)> = graphics
+            .iter()
+            .map(|g| match g {
+                graphics::Graphic::Sheen(s) => ("sheen", s.row, s.span.clone()),
+                graphics::Graphic::Wash(w) => ("wash", w.row, w.span.clone()),
+                graphics::Graphic::Glow(g) => ("glow", g.row, g.span.clone()),
+                _ => panic!("not a list image"),
+            })
+            .collect();
+        assert_eq!(
+            looks,
+            vec![
+                ("sheen", 2, 0..7),
+                ("wash", 3, 0..7),
+                ("glow", 4, 0..8),
+                ("sheen", 5, 0..6),
+            ]
+        );
+        let graphics::Graphic::Sheen(sheen) = &graphics[0] else {
+            panic!("a sheen");
+        };
+        assert_eq!(sheen.bg, bg);
+        assert_eq!(sheen.runs, [0..7]);
+    }
+
+    #[test]
+    fn list_entries_keep_their_cells_without_a_veil_or_when_reversed() {
+        use agent::Urgency;
+        let rows = [
+            entry("a long session name", Urgency::Working),
+            entry("another session name", Urgency::Working),
+        ];
+        let (buf, graphics) = drawn_list(&rows, 0, None);
+        assert!(graphics.is_empty());
+        let fg =
+            |buf: &Buffer, x: u16, y: u16| buf.cell(Position::new(x, y)).expect("in the list").fg;
+        let working = Config::default().palette.status(agent::Status::Working);
+        assert!(
+            (0..20).any(|x| fg(&buf, x, 2) != working),
+            "the characters are dimmed outside the band"
+        );
+        // The highlighted entry of a focused list is in reverse video.
+        let (_, graphics) = drawn_list(&rows, 0, Some((30, 30, 46)));
+        assert_eq!(graphics.len(), 1);
+        let graphics::Graphic::Sheen(sheen) = &graphics[0] else {
+            panic!("a sheen");
+        };
+        assert_eq!(sheen.row, 2);
+    }
+
+    #[test]
+    fn list_images_leave_cells_something_was_drawn_over() {
+        let rows = [
+            session(9, None),
+            entry("a long session name", agent::Urgency::Working),
+        ];
+        let config = Config::default();
+        let colors = palette::TermColors::default();
+        let look = ListLook {
+            config: &config,
+            colors: &colors,
+            veil: Some((30, 30, 46)),
+        };
+        let area = Rect::new(0, 0, 30, 8);
+        let mut buf = Buffer::empty(area);
+        let marks = render_session_list(&mut buf, area, &rows, 0, true, &look);
+        for x in 5..9 {
+            buf.cell_mut(Position::new(x, 2))
+                .expect("in the list")
+                .reset();
+        }
+        let graphics = entry_graphics(&marks, &buf);
+        let graphics::Graphic::Sheen(sheen) = &graphics[0] else {
+            panic!("a sheen");
+        };
+        assert_eq!(sheen.runs, vec![0..5, 9..21]);
+        assert_eq!(sheen.span, 0..21);
     }
 
     #[test]
