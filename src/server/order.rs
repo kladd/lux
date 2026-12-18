@@ -215,6 +215,29 @@ mod tests {
         assert_eq!(sorted(&order), vec![0, 1, 2, 3, 4, 5]);
     }
 
+    /// `slots` with this host's own heading on top.
+    fn headed_slots() -> Vec<Slot> {
+        let local = Slot {
+            group: None,
+            session: None,
+        };
+        [vec![local], slots()].concat()
+    }
+
+    #[test]
+    fn session_over_the_local_heading_goes_first() {
+        let mut order = ListOrder::default();
+        assert!(order.drop(&headed_slots(), Item::Session(2), 0));
+        assert_eq!(sorted(&order), vec![2, 0, 1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn host_group_stays_below_the_local_heading() {
+        let mut order = ListOrder::default();
+        assert!(!order.drop(&headed_slots(), Item::Host(8), 0));
+        assert_eq!(sorted(&order), vec![0, 1, 2, 3, 4, 5]);
+    }
+
     #[test]
     fn new_sessions_and_hosts_land_last_in_their_group() {
         let mut order = ListOrder::default();

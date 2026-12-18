@@ -4,6 +4,8 @@
 
 - Waiting agent tabs shimmer light blue in the switcher and get their
   own `◷` count in the status line.
+- With a remote host connected, local sessions get a `local` heading
+  and sessions are indented under their headings.
 
 ## 2026-12-06
 

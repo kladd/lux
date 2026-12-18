@@ -1654,13 +1654,14 @@ impl Server {
         (row < self.switcher_rows().len()).then_some(row)
     }
 
-    /// Hover shape over the session list: headings drag, sessions click.
+    /// Hover shape over the session list: a host's heading drags, sessions
+    /// click.
     fn list_pointer(&self, conn: ConnId, column: u16, row: u16) -> &'static str {
         let rows = self.switcher_rows();
         match self.list_row_at(conn, column, row).map(|r| &rows[r]) {
-            Some(SwitcherRow::Heading { .. }) => "grab",
+            Some(SwitcherRow::Heading { host: Some(_), .. }) => "grab",
             Some(SwitcherRow::Session(_)) => "pointer",
-            None => "default",
+            Some(SwitcherRow::Heading { host: None, .. }) | None => "default",
         }
     }
 
@@ -1671,7 +1672,11 @@ impl Server {
         };
         let rows = self.switcher_rows();
         let item = match &rows[row] {
-            SwitcherRow::Heading { host, .. } => order::Item::Host(*host),
+            SwitcherRow::Heading {
+                host: Some(host), ..
+            } => order::Item::Host(*host),
+            // This host's group stays first, so its heading doesn't drag.
+            SwitcherRow::Heading { host: None, .. } => return,
             SwitcherRow::Session(entry) => order::Item::Session(entry.sid),
         };
         if let Some(client) = self.clients.get_mut(&conn) {
@@ -2698,10 +2703,11 @@ fn render_grid(
 
 const SWITCHER_LIST_WIDTH: u16 = 28;
 
-/// A switcher row: a connected host's heading, or one of its sessions.
+/// A switcher row: a group's heading, or one of its sessions.
 enum SwitcherRow {
     Heading {
-        host: HostId,
+        /// `None` is this host's own group.
+        host: Option<HostId>,
         alias: String,
         offline: bool,
         dragged: bool,
@@ -2754,28 +2760,35 @@ fn switcher_order(
     )
 }
 
-/// `switcher_order` with a heading ahead of each host's group.
+/// What this host's own group goes under.
+const LOCAL_HEADING: &str = "local";
+
+/// `switcher_order` with a heading ahead of each host's group, and ahead
+/// of this host's own while there is another to tell it from.
 fn switcher_rows(
     sessions: &BTreeMap<SessionId, Session>,
     hosts: &BTreeMap<HostId, Host>,
     order: &order::ListOrder,
 ) -> Vec<SwitcherRow> {
     let mut rows = Vec::with_capacity(sessions.len());
+    let grouped = sessions.values().any(|s| s.host.is_some());
     let mut group = None;
     for sid in switcher_order(sessions, order) {
         let s = &sessions[&sid];
         let host = s.host.as_ref().map(|h| h.id);
-        if let Some(id) = host
-            && group != host
-        {
+        if grouped && group != Some(host) {
+            let alias = match host {
+                Some(id) => hosts.get(&id).map_or("?".into(), |h| h.alias.clone()),
+                None => LOCAL_HEADING.into(),
+            };
             rows.push(SwitcherRow::Heading {
-                host: id,
-                alias: hosts.get(&id).map_or("?".into(), |h| h.alias.clone()),
+                host,
+                alias,
                 offline: s.is_offline(),
                 dragged: false,
             });
         }
-        group = host;
+        group = Some(host);
         rows.push(SwitcherRow::Session(SwitcherEntry {
             sid,
             host,
@@ -2792,7 +2805,7 @@ fn list_slots(rows: &[SwitcherRow]) -> Vec<order::Slot> {
     rows.iter()
         .map(|row| match row {
             SwitcherRow::Heading { host, .. } => order::Slot {
-                group: Some(*host),
+                group: *host,
                 session: None,
             },
             SwitcherRow::Session(entry) => order::Slot {
@@ -2804,8 +2817,8 @@ fn list_slots(rows: &[SwitcherRow]) -> Vec<order::Slot> {
 }
 
 /// One row each below a blank top row, with a divider on the right when
-/// `area` has room. An unfocused list marks its highlight in bold rather
-/// than reversed.
+/// `area` has room. Sessions under headings sit a column in from them. An
+/// unfocused list marks its highlight in bold rather than reversed.
 fn render_session_list(
     buf: &mut Buffer,
     area: Rect,
@@ -2826,6 +2839,9 @@ fn render_session_list(
     // The row a drag carries.
     let carried = Style::default().fg(default_bg).bg(palette.accent);
     let list_w = SWITCHER_LIST_WIDTH.min(area.width);
+    let indent = rows
+        .iter()
+        .any(|row| matches!(row, SwitcherRow::Heading { .. })) as u16;
     let mut next = 0;
     for (row, entry) in rows.iter().enumerate() {
         let y = area.y + 1 + row as u16;
@@ -2876,7 +2892,7 @@ fn render_session_list(
         let text = format!(" {} ", entry.text);
         let len = text.chars().count();
         for (j, ch) in text.chars().enumerate() {
-            let x = area.x + j as u16;
+            let x = area.x + indent + j as u16;
             if x >= area.x + list_w {
                 break;
             }
@@ -2931,7 +2947,9 @@ fn list_view(
     let mut rows = switcher_rows(sessions, hosts, shown);
     for row in &mut rows {
         match (row, drag.item) {
-            (SwitcherRow::Heading { host, dragged, .. }, order::Item::Host(h)) if *host == h => {
+            (SwitcherRow::Heading { host, dragged, .. }, order::Item::Host(h))
+                if *host == Some(h) =>
+            {
                 *dragged = true;
             }
             (SwitcherRow::Session(entry), order::Item::Session(sid)) if entry.sid == sid => {
@@ -3228,7 +3246,7 @@ mod tests {
         })
     }
 
-    fn heading(host: HostId) -> SwitcherRow {
+    fn heading(host: Option<HostId>) -> SwitcherRow {
         SwitcherRow::Heading {
             host,
             alias: "dev".into(),
@@ -3261,11 +3279,17 @@ mod tests {
 
     #[test]
     fn heading_rows_are_slots_without_a_session() {
-        let rows = [session(0, None), heading(3), session(1, Some(3))];
+        let rows = [
+            heading(None),
+            session(0, None),
+            heading(Some(3)),
+            session(1, Some(3)),
+        ];
         let slot = |group, session| order::Slot { group, session };
         assert_eq!(
             list_slots(&rows),
             [
+                slot(None, None),
                 slot(None, Some(0)),
                 slot(Some(3), None),
                 slot(Some(3), Some(1))

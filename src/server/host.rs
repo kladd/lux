@@ -1210,9 +1210,11 @@ mod tests {
         let (near, far) = UnixStream::pair().unwrap();
         let null = || File::options().read(true).write(true).open("/dev/null");
         let (stdin, stdout) = (null().unwrap(), null().unwrap());
-        hub.attach_remote(CLI_CONN, near, address, stdin.into(), stdout);
+        // Before the attach, which may close the other end: macOS won't
+        // set options on a socket whose peer is gone.
         far.set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
+        hub.attach_remote(CLI_CONN, near, address, stdin.into(), stdout);
         far
     }
 
