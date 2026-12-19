@@ -14,6 +14,12 @@
 //! glint that sweeps a working entry. The wash is a veil two crossing
 //! waves thin and thicken over a waiting entry. The glow swells behind a
 //! blocked entry.
+//!
+//! The dim is a veil over a whole unfocused window, deepening toward its
+//! edges so the window reads as set back. A window is too large to send
+//! an image of, so the dim is nine small ones: four corners at their own
+//! size, four edge strips a pixel thick stretched along their edge, and a
+//! single pixel stretched over the middle.
 
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -56,9 +62,16 @@ const WASHES: [(u16, u64); 2] = [(16, 7_000), (10, 10_000)];
 const GLOW_CELLS: u16 = ENTRY + 2 * GLOW_FADE;
 const GLOW_FADE: u16 = 2;
 pub const GLOW_LAYERS: u8 = 8;
+/// Rows in the band along a dim's edges where it deepens, the share of a
+/// window's color that shows through its middle and through its very
+/// edge, and how many layers a dim fades in by.
+pub const DIM_BAND: u16 = 2;
+const DIM_MIDDLE: f32 = 0.70;
+const DIM_EDGE: f32 = 0.38;
+pub const DIM_LAYERS: u8 = 4;
 /// The image ids these are transmitted under, one per color and look.
 const FIRST_ID: u32 = 7_573_700;
-const IMAGES: usize = 48;
+const IMAGES: usize = 96;
 
 /// What an image shows, besides its color.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,6 +90,27 @@ enum Look {
     Wash(u8),
     /// One layer of a glow.
     Glow,
+    /// A piece of a dim, whole or as one of the layers it fades in by.
+    Dim { piece: Piece, whole: bool },
+}
+
+/// The pieces a dim is made of. A corner or an edge is named for the
+/// sides of the window it lies along.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Piece {
+    Corner {
+        right: bool,
+        bottom: bool,
+    },
+    /// The strip along the top or bottom.
+    Level {
+        bottom: bool,
+    },
+    /// The strip along the left or right.
+    Upright {
+        right: bool,
+    },
+    Middle,
 }
 
 /// What one rule shows, as the session's last frame left it.
@@ -89,6 +123,19 @@ pub enum Graphic {
     Sheen(Sheen),
     Wash(Wash),
     Glow(Glow),
+    Dim(Dim),
+}
+
+/// One unfocused window's dim.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Dim {
+    /// The window's first column and row, and its columns and rows.
+    pub at: (u16, u16),
+    pub size: (u16, u16),
+    /// How many layers strong, of `DIM_LAYERS`.
+    pub level: u8,
+    /// The background the dim sinks the window into, darkened.
+    pub color: Rgb,
 }
 
 /// One working entry's sheen.
@@ -191,8 +238,19 @@ struct Placement {
     /// its top.
     inset: u16,
     drop: u16,
-    /// Whether it lies under the text rather than over it.
-    under: bool,
+    /// Where it lies among the text and the other images.
+    layer: Layer,
+    /// The columns and rows it is stretched over, if it is.
+    stretch: Option<(u16, u16)>,
+}
+
+/// Where an image lies, from the bottom up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Layer {
+    UnderText,
+    OverText,
+    /// Over the other images of a window, which a dim sets back with it.
+    OverWindow,
 }
 
 /// Part of an image to show along a row: the pixels of the row it covers,
@@ -243,6 +301,15 @@ fn size(look: Look, (cw, ch): (u16, u16)) -> (u16, u16) {
         Look::Sheen => (2 * SHEEN_REACH * cw, ch),
         Look::Wash(wave) => (WASHES[usize::from(wave)].0 * cw, ch),
         Look::Glow => (GLOW_CELLS * cw, ch),
+        Look::Dim { piece, .. } => {
+            let (bw, bh) = (dim_band_cols((cw, ch)) * cw, DIM_BAND * ch);
+            match piece {
+                Piece::Corner { .. } => (bw, bh),
+                Piece::Level { .. } => (1, bh),
+                Piece::Upright { .. } => (bw, 1),
+                Piece::Middle => (1, 1),
+            }
+        }
     }
 }
 
@@ -446,6 +513,74 @@ fn glow_rgba(color: Rgb, (cw, ch): (u16, u16)) -> Vec<u8> {
     })
 }
 
+/// Columns in the band along a dim's sides, as wide as the band along
+/// its top and bottom is deep.
+pub fn dim_band_cols((cw, ch): (u16, u16)) -> u16 {
+    (DIM_BAND * ch).div_ceil(cw.max(1))
+}
+
+/// A piece of a dim as RGBA: as opaque as its distance from the window's
+/// nearest edge makes it, or, as a layer, as opaque as makes `DIM_LAYERS`
+/// of them laid together come to that.
+fn dim_rgba(color: Rgb, piece: Piece, whole: bool, cell: (u16, u16)) -> Vec<u8> {
+    let look = Look::Dim { piece, whole };
+    let (bw, bh) = (
+        f32::from(dim_band_cols(cell) * cell.0),
+        f32::from(DIM_BAND * cell.1),
+    );
+    let ch = f32::from(cell.1);
+    shaded(color, look, cell, |x, y| {
+        let across = |right: bool| if right { bw - x } else { x };
+        let down = |bottom: bool| if bottom { bh - y } else { y };
+        let depth = match piece {
+            Piece::Corner { right, bottom } => Some(across(right).min(down(bottom))),
+            Piece::Level { bottom } => Some(down(bottom)),
+            Piece::Upright { right } => Some(across(right)),
+            Piece::Middle => None,
+        };
+        let deepening = depth.map_or(0.0, |d| (-(d / (0.9 * ch)).powi(2)).exp());
+        let opaque = (1.0 - DIM_MIDDLE) + (DIM_MIDDLE - DIM_EDGE) * deepening;
+        if whole {
+            opaque
+        } else {
+            1.0 - (1.0 - opaque).powf(1.0 / f32::from(DIM_LAYERS))
+        }
+    })
+}
+
+/// A piece of a dim, its first column and row, and the columns and rows
+/// it covers.
+type Patch = (Piece, (u16, u16), (u16, u16));
+
+/// Where each piece of `dim` goes. A window too small for a band along every
+/// side takes the middle's shade all over.
+fn dim_pieces(dim: &Dim, cell: (u16, u16)) -> Vec<Patch> {
+    let ((x, y), (w, h)) = (dim.at, dim.size);
+    let (bc, br) = (dim_band_cols(cell), DIM_BAND);
+    if w < 2 * bc || h < 2 * br {
+        return vec![(Piece::Middle, (x, y), (w, h))];
+    }
+    let (mc, mr) = (w - 2 * bc, h - 2 * br);
+    let (right, bottom) = (x + bc + mc, y + br + mr);
+    let corner = |right: bool, bottom: bool| Piece::Corner { right, bottom };
+    let pieces = [
+        (corner(false, false), (x, y), (bc, br)),
+        (corner(true, false), (right, y), (bc, br)),
+        (corner(false, true), (x, bottom), (bc, br)),
+        (corner(true, true), (right, bottom), (bc, br)),
+        (Piece::Level { bottom: false }, (x + bc, y), (mc, br)),
+        (Piece::Level { bottom: true }, (x + bc, bottom), (mc, br)),
+        (Piece::Upright { right: false }, (x, y + br), (bc, mr)),
+        (Piece::Upright { right: true }, (right, y + br), (bc, mr)),
+        (Piece::Middle, (x + bc, y + br), (mc, mr)),
+    ];
+    // A window only as large as its bands has no middle.
+    pieces
+        .into_iter()
+        .filter(|&(_, _, (cols, rows))| cols > 0 && rows > 0)
+        .collect()
+}
+
 /// Sends an image under `id` without showing it.
 fn transmit(out: &mut String, id: u32, (color, look): (Rgb, Look), cell: (u16, u16)) {
     use base64::Engine as _;
@@ -458,6 +593,7 @@ fn transmit(out: &mut String, id: u32, (color, look): (Rgb, Look), cell: (u16, u
         Look::Sheen => sheen_rgba(color, cell),
         Look::Wash(wave) => wash_rgba(color, wave, cell),
         Look::Glow => glow_rgba(color, cell),
+        Look::Dim { piece, whole } => dim_rgba(color, piece, whole, cell),
     };
     let data = base64::engine::general_purpose::STANDARD.encode(rgba);
     // Payloads go in chunks of at most 4096 bytes.
@@ -510,7 +646,8 @@ fn placements(comet: &Comet, image: u32, next: &mut u32, cell: (u16, u16)) -> Ve
             height: cell.1,
             inset: (from % cw) as u16,
             drop: 0,
-            under: false,
+            layer: Layer::OverText,
+            stretch: None,
         });
     }
     out
@@ -561,7 +698,8 @@ fn tide_placements(
                 height: cell.1,
                 inset: (from % cw) as u16,
                 drop: 0,
-                under: false,
+                layer: Layer::OverText,
+                stretch: None,
             });
             *next += 1;
             from += shown;
@@ -576,7 +714,7 @@ fn clipped(
     stretches: &[Stretch],
     runs: &[Range<u16>],
     row: u16,
-    under: bool,
+    layer: Layer,
     next: &mut u32,
     cell: (u16, u16),
 ) -> Vec<Placement> {
@@ -601,7 +739,8 @@ fn clipped(
                 height: cell.1,
                 inset: (from % cw) as u16,
                 drop: 0,
-                under,
+                layer,
+                stretch: None,
             });
         }
     }
@@ -692,7 +831,11 @@ pub fn retime(graphics: &mut [Graphic], elapsed: Duration) {
                 let breath = 0.5 * (1.0 - (std::f32::consts::TAU * phase).cos());
                 glow.level = (breath * f32::from(GLOW_LAYERS)).round() as u8;
             }
-            Graphic::Comet(_) | Graphic::Jolt(_) | Graphic::Tide(_) | Graphic::Twinkle(_) => {}
+            Graphic::Comet(_)
+            | Graphic::Jolt(_)
+            | Graphic::Tide(_)
+            | Graphic::Twinkle(_)
+            | Graphic::Dim(_) => {}
         }
     }
 }
@@ -787,6 +930,25 @@ fn looks(graphic: &Graphic) -> Vec<(Rgb, Look)> {
         Graphic::Sheen(sheen) => vec![(sheen.bg, Look::Sheen)],
         Graphic::Wash(wash) => vec![(wash.bg, Look::Wash(0)), (wash.bg, Look::Wash(1))],
         Graphic::Glow(glow) => vec![(glow.color, Look::Glow)],
+        Graphic::Dim(dim) => {
+            let whole = dim.level >= DIM_LAYERS;
+            let pieces = [false, true].into_iter().flat_map(|a| {
+                [false, true].into_iter().map(move |b| Piece::Corner {
+                    right: a,
+                    bottom: b,
+                })
+            });
+            pieces
+                .chain([
+                    Piece::Level { bottom: false },
+                    Piece::Level { bottom: true },
+                    Piece::Upright { right: false },
+                    Piece::Upright { right: true },
+                    Piece::Middle,
+                ])
+                .map(|piece| (dim.color, Look::Dim { piece, whole }))
+                .collect()
+        }
     }
 }
 
@@ -838,7 +1000,8 @@ pub fn update(drawn: &mut Drawn, graphics: &[Graphic], cell: (u16, u16)) -> Stri
                             height: cell.1,
                             inset: 0,
                             drop: 0,
-                            under: false,
+                            layer: Layer::OverText,
+                            stretch: None,
                         });
                     }
                 }
@@ -866,7 +1029,8 @@ pub fn update(drawn: &mut Drawn, graphics: &[Graphic], cell: (u16, u16)) -> Stri
                             height: star_side(large),
                             inset,
                             drop,
-                            under: false,
+                            layer: Layer::OverText,
+                            stretch: None,
                         });
                     }
                 }
@@ -878,7 +1042,7 @@ pub fn update(drawn: &mut Drawn, graphics: &[Graphic], cell: (u16, u16)) -> Stri
                         &stretch,
                         &sheen.runs,
                         sheen.row,
-                        false,
+                        Layer::OverText,
                         &mut next,
                         cell,
                     ));
@@ -890,7 +1054,12 @@ pub fn update(drawn: &mut Drawn, graphics: &[Graphic], cell: (u16, u16)) -> Stri
                     if let Some(image) = image_for(drawn, &mut out, look, &used) {
                         let stretches = wash_stretches(wash, wave, image, cell.0);
                         placed.extend(clipped(
-                            &stretches, &wash.runs, wash.row, false, &mut next, cell,
+                            &stretches,
+                            &wash.runs,
+                            wash.row,
+                            Layer::OverText,
+                            &mut next,
+                            cell,
                         ));
                     }
                 }
@@ -900,8 +1069,52 @@ pub fn update(drawn: &mut Drawn, graphics: &[Graphic], cell: (u16, u16)) -> Stri
                     let stretches = glow_stretches(glow, image, cell.0);
                     for _ in 0..glow.level.min(GLOW_LAYERS) {
                         placed.extend(clipped(
-                            &stretches, &glow.runs, glow.row, true, &mut next, cell,
+                            &stretches,
+                            &glow.runs,
+                            glow.row,
+                            Layer::UnderText,
+                            &mut next,
+                            cell,
                         ));
+                    }
+                }
+            }
+            Graphic::Dim(dim) => {
+                // Faded all the way in, one whole image does for the
+                // layers.
+                let whole = dim.level >= DIM_LAYERS;
+                let layers = if whole { 1 } else { dim.level };
+                let pieces: Vec<(Patch, Option<u32>)> = dim_pieces(dim, cell)
+                    .into_iter()
+                    .map(|patch| {
+                        let look = Look::Dim {
+                            piece: patch.0,
+                            whole,
+                        };
+                        (patch, image_for(drawn, &mut out, (dim.color, look), &used))
+                    })
+                    .collect();
+                // A layer's pieces keep their ids as more are laid over.
+                for _ in 0..layers {
+                    for &((piece, (col, row), (cols, rows)), image) in &pieces {
+                        let id = next;
+                        next += 1;
+                        let (width, height) = size(Look::Dim { piece, whole }, cell);
+                        if let Some(image) = image {
+                            placed.push(Placement {
+                                image,
+                                id,
+                                row,
+                                col,
+                                crop: 0,
+                                width,
+                                height,
+                                inset: 0,
+                                drop: 0,
+                                layer: Layer::OverWindow,
+                                stretch: Some((cols, rows)),
+                            });
+                        }
                     }
                 }
             }
@@ -920,9 +1133,17 @@ pub fn update(drawn: &mut Drawn, graphics: &[Graphic], cell: (u16, u16)) -> Stri
             continue;
         }
         // Placing again under the same ids moves the window already there.
+        let z = match p.layer {
+            Layer::UnderText => -1,
+            Layer::OverText => 1,
+            Layer::OverWindow => 2,
+        };
+        let stretch = p
+            .stretch
+            .map_or(String::new(), |(cols, rows)| format!("c={cols},r={rows},"));
         let _ = write!(
             out,
-            "\x1b[{};{}H\x1b_Ga=p,i={},p={},x={},y=0,w={},h={},X={},Y={},z={},C=1,q=2\x1b\\",
+            "\x1b[{};{}H\x1b_Ga=p,i={},p={},x={},y=0,w={},h={},X={},Y={},{stretch}z={z},C=1,q=2\x1b\\",
             p.row + 1,
             p.col + 1,
             p.image,
@@ -932,7 +1153,6 @@ pub fn update(drawn: &mut Drawn, graphics: &[Graphic], cell: (u16, u16)) -> Stri
             p.height,
             p.inset,
             p.drop,
-            if p.under { -1 } else { 1 },
         );
     }
     drawn.placed = placed;
@@ -989,7 +1209,8 @@ mod tests {
                 height: 20,
                 inset: 5,
                 drop: 0,
-                under: false,
+                layer: Layer::OverText,
+                stretch: None,
             }]
         );
     }
@@ -1446,5 +1667,116 @@ mod tests {
             panic!("a glow");
         };
         assert_eq!(glow.level, GLOW_LAYERS, "the breath is at its fullest");
+    }
+
+    fn dim(level: u8, size: (u16, u16)) -> Dim {
+        Dim {
+            at: (10, 5),
+            size,
+            level,
+            color: (20, 20, 30),
+        }
+    }
+
+    #[test]
+    fn dim_deepens_from_the_middle_to_the_edge() {
+        let alpha = |piece: Piece, x: usize, y: usize| {
+            let px = dim_rgba((20, 20, 30), piece, true, CELL);
+            let (width, _) = size(Look::Dim { piece, whole: true }, CELL);
+            px[(y * usize::from(width) + x) * 4 + 3]
+        };
+        // 70% shows through the middle and 38% at the very edge.
+        assert_eq!(alpha(Piece::Middle, 0, 0), 77);
+        let top = Piece::Level { bottom: false };
+        assert!(
+            (155..=158).contains(&alpha(top, 0, 0)),
+            "{}",
+            alpha(top, 0, 0)
+        );
+        assert!(
+            alpha(top, 0, 39) <= 78,
+            "the band ends at the middle's shade"
+        );
+        assert_eq!(
+            alpha(Piece::Level { bottom: true }, 0, 39),
+            alpha(top, 0, 0)
+        );
+        let left = Piece::Upright { right: false };
+        assert_eq!(alpha(left, 0, 0), alpha(top, 0, 0));
+        // A corner is as deep as its nearer edge makes it.
+        let corner = Piece::Corner {
+            right: false,
+            bottom: false,
+        };
+        assert_eq!(alpha(corner, 30, 5), alpha(top, 0, 5));
+        assert_eq!(alpha(corner, 5, 30), alpha(left, 5, 0));
+    }
+
+    #[test]
+    fn dim_layers_come_to_the_whole() {
+        for piece in [Piece::Middle, Piece::Level { bottom: false }] {
+            let first = |whole: bool| f32::from(dim_rgba((0, 0, 0), piece, whole, CELL)[3]) / 255.0;
+            let through = (1.0 - first(false)).powi(i32::from(DIM_LAYERS));
+            assert!((through - (1.0 - first(true))).abs() < 0.02, "{piece:?}");
+        }
+    }
+
+    #[test]
+    fn dim_pieces_tile_the_window() {
+        // A 10x20 cell makes the side bands 4 columns to the 2 rows.
+        let pieces = dim_pieces(&dim(DIM_LAYERS, (40, 12)), CELL);
+        assert_eq!(pieces.len(), 9);
+        let cells: u32 = pieces
+            .iter()
+            .map(|&(_, _, (w, h))| u32::from(w) * u32::from(h))
+            .sum();
+        assert_eq!(cells, 40 * 12);
+        assert_eq!(
+            pieces[3],
+            (
+                Piece::Corner {
+                    right: true,
+                    bottom: true
+                },
+                (46, 15),
+                (4, 2),
+            )
+        );
+        assert_eq!(pieces[8], (Piece::Middle, (14, 7), (32, 8)));
+        // Too small for bands, a window is the middle's shade all over.
+        let small = dim_pieces(&dim(DIM_LAYERS, (6, 12)), CELL);
+        assert_eq!(small, vec![(Piece::Middle, (10, 5), (6, 12))]);
+        // And one only as wide as its bands has no middle to it.
+        assert_eq!(dim_pieces(&dim(DIM_LAYERS, (8, 12)), CELL).len(), 6);
+    }
+
+    #[test]
+    fn update_stretches_a_dim_over_the_window_above_its_other_images() {
+        let mut drawn = Drawn::default();
+        let out = update(&mut drawn, &[Graphic::Dim(dim(DIM_LAYERS, (40, 12)))], CELL);
+        assert_eq!(out.matches("a=t,").count(), 9);
+        assert_eq!(out.matches("a=p,").count(), 9);
+        // The middle is one pixel over 32 columns and 8 rows.
+        assert!(out.contains("\x1b[8;15H\x1b_Ga=p,"));
+        assert!(out.contains("x=0,y=0,w=1,h=1,X=0,Y=0,c=32,r=8,z=2,"));
+        assert_eq!(
+            update(&mut drawn, &[Graphic::Dim(dim(DIM_LAYERS, (40, 12)))], CELL),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_dim_fades_in_by_layers() {
+        let mut drawn = Drawn::default();
+        let one = update(&mut drawn, &[Graphic::Dim(dim(1, (40, 12)))], CELL);
+        assert_eq!(one.matches("a=p,").count(), 9);
+        let two = update(&mut drawn, &[Graphic::Dim(dim(2, (40, 12)))], CELL);
+        assert!(!two.contains("a=t,"), "the layers are one set of images");
+        assert_eq!(two.matches("a=p,").count(), 9);
+        let whole = update(&mut drawn, &[Graphic::Dim(dim(DIM_LAYERS, (40, 12)))], CELL);
+        assert_eq!(whole.matches("a=t,").count(), 9);
+        assert_eq!(whole.matches("a=d,d=i").count(), 18);
+        let none = update(&mut drawn, &[Graphic::Dim(dim(0, (40, 12)))], CELL);
+        assert!(!none.contains("a=p,"));
     }
 }

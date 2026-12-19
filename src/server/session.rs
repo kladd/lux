@@ -24,9 +24,9 @@ use termwiz::surface::CursorVisibility;
 
 use crate::server::agent;
 use crate::server::anim::{self, Anim};
-use crate::server::config::{self, Config, ProgressIndicator};
+use crate::server::config::{self, Config};
 use crate::server::ex::{self, ExCommand};
-use crate::server::graphics::{self, Comet, Graphic, Jolt, Tide, Twinkle};
+use crate::server::graphics::{self, Comet, Dim, Graphic, Jolt, Tide, Twinkle};
 use crate::server::host::{self, HostId, HostLink};
 use crate::server::input;
 use crate::server::keys::{Command, KeyMatch, KeyTrie};
@@ -457,8 +457,9 @@ pub struct Session {
     pet_covered: bool,
     /// When the pet came back from being covered.
     pet_returned: Option<Instant>,
-    /// Whether the server's client draws images over the rules.
-    rule_graphics: bool,
+    /// The cell size in pixels of the server's client, if it draws images
+    /// over the interface.
+    graphics_cell: Option<(u16, u16)>,
     /// The rule images the last frame drawn left room for.
     rules: Vec<Graphic>,
     /// Whether any of them changed between the last two frames.
@@ -551,7 +552,7 @@ impl Session {
             pet_cells: None,
             pet_covered: false,
             pet_returned: None,
-            rule_graphics: false,
+            graphics_cell: None,
             rules: Vec::new(),
             rules_moving: false,
             transitions: Transitions::default(),
@@ -1136,9 +1137,9 @@ impl Session {
         }
     }
 
-    pub fn set_rule_graphics(&mut self, on: bool) {
-        if self.rule_graphics != on {
-            self.rule_graphics = on;
+    pub fn set_graphics(&mut self, cell: Option<(u16, u16)>) {
+        if self.graphics_cell != cell {
+            self.graphics_cell = cell;
             self.force_redraw = true;
         }
     }
@@ -2992,10 +2993,29 @@ impl Session {
         // A preview is a picture of the session, not the session on screen.
         // A transition moves and recolors cells, so nothing under it is
         // where an image would expect it, and the rule keeps to cells.
-        let graphics = self.rule_graphics
-            && !self.previewing
-            && !transitions.running()
-            && config.progress_indicator == ProgressIndicator::Graphic;
+        let images = self
+            .graphics_cell
+            .filter(|_| !self.previewing && config.graphics);
+        let graphics = images.is_some() && !transitions.running();
+        // An image dims an unfocused window where its background is known
+        // and nothing is drawn over it, which the image would dim too.
+        let popovers = [
+            self.view.prompt.as_ref().map(|p| p.line),
+            self.view.prompt.as_ref().and_then(|p| p.suggestion_row),
+            self.view.hints.as_ref().map(|h| h.rect),
+        ];
+        let veil = images
+            .filter(|_| !transitions.covering())
+            .zip(colors.bg)
+            .map(|(cell, bg)| (cell, palette::darkened(bg, DIM_TINT)));
+        let veiled = |rect: Rect| {
+            veil.filter(|&(cell, _)| {
+                rect.height >= 2 * graphics::DIM_BAND
+                    && rect.width >= 2 * graphics::dim_band_cols(cell)
+                    && !popovers.iter().flatten().any(|p| near(*p, rect))
+            })
+        };
+        let mut dims: Vec<Graphic> = Vec::new();
         let mut rules: Vec<(RuleMark, Rect)> = Vec::new();
         let zooming = transitions.zoom_state().map(|z| z.window);
         let hidden = |id: WindowId| {
@@ -3034,7 +3054,16 @@ impl Session {
                     self.view.elapsed,
                     graphics,
                 );
-                if unfocused {
+                if unfocused && let Some((_, color)) = veiled(win.rect) {
+                    // The cells keep their colors under the image.
+                    let alpha = transitions.dim_alpha(chrome.window).unwrap_or(1.0);
+                    dims.push(Graphic::Dim(Dim {
+                        at: (win.rect.x, win.rect.y),
+                        size: (win.rect.width, win.rect.height),
+                        level: (alpha * f32::from(graphics::DIM_LAYERS)).round() as u8,
+                        color,
+                    }));
+                } else if unfocused {
                     match transitions.dim_mut(chrome.window) {
                         Some(fade) => {
                             fade.process(Duration::ZERO, buf, win.rect);
@@ -3108,13 +3137,16 @@ impl Session {
             let drawn: Vec<Graphic> = rules
                 .iter()
                 .filter_map(|(rule, bar)| rule_image(rule, *bar, buf))
+                .chain(dims)
                 .collect();
             // Stars change at the pace of the other animations.
             self.rules_moving = drawn.iter().any(|graphic| match graphic {
                 Graphic::Jolt(_) | Graphic::Tide(_) => true,
-                Graphic::Twinkle(_) | Graphic::Sheen(_) | Graphic::Wash(_) | Graphic::Glow(_) => {
-                    false
-                }
+                Graphic::Twinkle(_)
+                | Graphic::Sheen(_)
+                | Graphic::Wash(_)
+                | Graphic::Glow(_)
+                | Graphic::Dim(_) => false,
                 Graphic::Comet(comet) => self.rules.iter().any(|old| match old {
                     Graphic::Comet(old) => {
                         (old.row, &old.bar) == (comet.row, &comet.bar)
@@ -3358,6 +3390,21 @@ fn render_matches(tab: &Tab, palette: &Palette, buf: &mut Buffer) {
             }
         }
     }
+}
+
+/// How far toward black the image over an unfocused window is darkened
+/// from the background.
+const DIM_TINT: f32 = 0.35;
+
+/// Whether `popover`, or the shadow it casts, reaches into `rect`.
+fn near(popover: Rect, rect: Rect) -> bool {
+    let reach = Rect {
+        x: popover.x.saturating_sub(2),
+        y: popover.y.saturating_sub(1),
+        width: popover.width + 4,
+        height: popover.height + 2,
+    };
+    reach.intersects(rect)
 }
 
 /// A rule drawn for an image to go over: at rest for a comet to run along,

@@ -162,6 +162,19 @@ impl Transitions {
         self.dims.retain(|(id, _)| *id != window);
     }
 
+    /// Whether a transition is moving cells about, as a dim's fade
+    /// doesn't.
+    pub fn covering(&self) -> bool {
+        self.zoom.is_some() || self.materialize.is_some()
+    }
+
+    /// How far `window`'s fade into its dimmed shade has come, of 1, if
+    /// one is under way.
+    pub fn dim_alpha(&self, window: WindowId) -> Option<f32> {
+        let (_, effect) = self.dims.iter().find(|(id, _)| *id == window)?;
+        Some(effect.timer().map_or(1.0, |t| t.alpha()))
+    }
+
     pub fn dim_mut(&mut self, window: WindowId) -> Option<&mut Effect> {
         self.dims
             .iter_mut()

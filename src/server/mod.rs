@@ -2585,17 +2585,14 @@ impl Server {
         for (sid, session) in self.sessions.iter_mut() {
             session.set_pet(pets.get(sid).copied());
         }
-        let graphics: Vec<SessionId> = self
+        let graphics: HashMap<SessionId, (u16, u16)> = self
             .clients
             .values()
-            .filter(|c| {
-                let sidebar = sidebar_width(&self.config, term::fd_size(&c.raw_out));
-                graphics_cell(c).is_some() && pet_view(c, sidebar)
-            })
-            .map(|c| c.attached)
+            .filter(|c| pet_view(c, sidebar_width(&self.config, term::fd_size(&c.raw_out))))
+            .filter_map(|c| Some((c.attached, graphics_cell(c)?)))
             .collect();
         for (sid, session) in self.sessions.iter_mut() {
-            session.set_rule_graphics(graphics.contains(sid));
+            session.set_graphics(graphics.get(sid).copied());
         }
         let Server {
             sessions,
@@ -2681,7 +2678,7 @@ fn graphics_cell(client: &Client) -> Option<(u16, u16)> {
 /// the config asks for them.
 fn entry_veil(client: &Client, config: &Config) -> Option<(u8, u8, u8)> {
     graphics_cell(client)
-        .filter(|_| config.progress_indicator == config::ProgressIndicator::Graphic)
+        .filter(|_| config.graphics)
         .and(client.colors.bg)
 }
 

@@ -264,6 +264,12 @@ pub fn faded(color: Color, palette: &Palette, colors: &TermColors, factor: f32) 
     toward(color, fg, bg_rgb(palette, colors), colors, factor)
 }
 
+/// `color` taken `by` of the way to black.
+pub fn darkened((r, g, b): (u8, u8, u8), by: f32) -> (u8, u8, u8) {
+    let ch = |c: u8| (f32::from(c) * (1.0 - by)) as u8;
+    (ch(r), ch(g), ch(b))
+}
+
 /// Fades every cell in `rect` toward the terminal's background, leaving
 /// default backgrounds as they are.
 pub fn fade(buf: &mut Buffer, rect: Rect, palette: &Palette, colors: &TermColors, factor: f32) {

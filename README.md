@@ -72,8 +72,7 @@ notify = false              # no desktop notifications
 copy-on-select = false      # yank selections only on right-click
 osc-titles = "all"          # none, agents (default), or all
 rule-style = "dots"         # rule (default) or dots
-progress-indicator = "text" # graphic (default, on terminals with kitty
-                            # graphics) or text
+graphics = false            # no kitty graphics images over the interface
 dim-unfocused = false       # don't darken unfocused windows
 shadows = true              # popovers cast shadows
 layout-transitions = false  # snap zoom instead of animating

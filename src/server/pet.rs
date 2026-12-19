@@ -383,7 +383,7 @@ pub fn kitty(
         if i == 0 {
             let _ = write!(
                 out,
-                "\x1b_Ga=T,f=32,s={width},v={height},i={KITTY_ID},p=1,c={cols},r={rows},C=1,q=2,m={more};{chunk}\x1b\\"
+                "\x1b_Ga=T,f=32,s={width},v={height},i={KITTY_ID},p=1,c={cols},r={rows},z=3,C=1,q=2,m={more};{chunk}\x1b\\"
             );
         } else {
             let _ = write!(out, "\x1b_Gm={more};{chunk}\x1b\\");
@@ -536,7 +536,7 @@ mod tests {
         let out = kitty(&px, 1.0, WIDTH, HEIGHT, COLS, ROWS);
         let first = out.split("\x1b\\").next().unwrap();
         assert!(first.starts_with("\x1b_Ga=T,f=32,s=72,v=36,"));
-        assert!(first.contains(",c=8,r=2,C=1,q=2,m=1;"));
+        assert!(first.contains(",c=8,r=2,z=3,C=1,q=2,m=1;"));
         // 72×36×4 bytes is 13824 base64 characters: four chunks.
         assert_eq!(out.matches("\x1b_G").count(), 4);
         assert_eq!(out.matches("m=1;").count(), 3);

@@ -261,7 +261,7 @@ mod tests {
         assert!(suggestions("config-set ").contains(&"prefix"));
         assert_eq!(complete("config-set s").as_deref(), Some("config-set s"));
         assert_eq!(
-            complete("config-set gr").as_deref(),
+            complete("config-set gri").as_deref(),
             Some("config-set grid-mouse ")
         );
         assert_eq!(
